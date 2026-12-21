@@ -29,3 +29,19 @@ clean:
 	rm -rf build
 
 .PHONY: test clean
+
+# Emulated microcontroller run: needs arm-none-eabi-gcc (with newlib) and qemu-system-arm. Not part of `test`.
+MCU = -mcpu=cortex-m4 -mthumb -mfloat-abi=hard -mfpu=fpv4-sp-d16 -std=c99 -Os -Wall -Wextra -ffunction-sections \
+	-fdata-sections -nostartfiles -Wl,--gc-sections
+sim: pltx_rec.c pltx_rec.h sim/fw.c sim/gen.h sim/host.c sim/link.ld
+	mkdir -p build/sim
+	arm-none-eabi-gcc $(MCU) $(SIM_FLAGS) -T sim/link.ld -o build/sim/fw.elf sim/fw.c pltx_rec.c -lgcc -lc
+	$(CC) $(WARN) $(CFLAGS) $(SIM_FLAGS) -o build/sim/host sim/host.c pltx_rec.c
+	./build/sim/host build/sim/reference.pltx
+	rm -f build/sim/serial.pltx
+	qemu-system-arm -M mps2-an386 -nographic -semihosting -monitor none -kernel build/sim/fw.elf \
+		-serial file:build/sim/serial.pltx -serial stdio
+	cmp build/sim/serial.pltx build/sim/reference.pltx && echo "serial output matches the host reference"
+	arm-none-eabi-size build/sim/fw.elf
+
+.PHONY: sim

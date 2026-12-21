@@ -103,15 +103,20 @@ loss everything up to the last commit stays readable; `pltx finalize` removes th
 index that makes remote reads cheap. Finalize before uploading: an unfinished file has no root index, so a remote
 reader walks the commit chain with one request per segment.
 
-Measured with the default macros, 8 int16 channels at 1 kHz for one hour (synthetic data, x86-64 Linux):
+Measured with 8 int16 channels at 1 kHz (synthetic data):
 
 | | Result |
 | --- | --- |
-| File size, slow signals with a few counts of noise | 40.9 MB |
-| File size, random 16-bit values (worst case) | 68.3 MB |
-| Writer state (`sizeof(pltx_rec)`) + CRC table | 8,256 + 1,024 bytes |
-| Deepest stack, from the compiler's stack-usage report, excluding your write function | about 0.9 KB |
+| File size for one hour, slow signals with a few counts of noise (x86-64) | 40.9 MB |
+| File size for one hour, random 16-bit values (worst case, x86-64) | 68.3 MB |
+| RAM on an emulated Cortex-M4: writer state + CRC table + deepest stack, write function included | 8,248 + 1,024 + at most 480 bytes |
+| The same with `PLTX_SMALL` (CRC table in flash, 64 bytes) | 8,248 + at most 424 bytes |
+| Writer code size, Cortex-M4 / ESP32-S3 (`-Os`) | 3.3 KB / 3.4 KB |
 | Reading 10 s of one channel from a local S3-compatible server after `pltx finalize` | 4 requests, 343 KB |
+
+The emulated run (`make -C c sim`, QEMU `mps2-an386`) records 60 s, sends the file out of a serial port, and checks that
+the bytes match the same recording made on the host. The tests also produce identical files on 32-bit ARM and on a
+big-endian CPU. None of this replaces a run on a real board.
 
 The compiler must have a 64-bit `double` (most 32-bit microcontroller toolchains do; 8-bit AVR toolchains such as the
 one shipped with the Arduino IDE do not, and the build stops with an error). For very small RAM, define `PLTX_SMALL`
