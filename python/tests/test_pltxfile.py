@@ -105,3 +105,17 @@ def test_writer_refuses_time_going_back(tmp_path):
     with pytest.raises(KeyError):
         w.write("b", [3.0], [0.0])
     w.close()
+
+
+def test_writer_does_not_replace_a_file_unless_asked(tmp_path):
+    path = tmp_path / "keep.pltx"
+    path.write_bytes(b"precious")
+    with pytest.raises(FileExistsError):
+        pltxfile.Writer(path, ["a"])
+    assert path.read_bytes() == b"precious"
+    with pytest.raises(ValueError):
+        pltxfile.Writer(path, ["a", "a"], overwrite=True)
+    assert path.read_bytes() == b"precious"
+    with pltxfile.Writer(path, ["a"], overwrite=True) as w:
+        w.write("a", [0.0, 1.0], [1.0, 2.0])
+    assert pltxfile.verify(path)["ok"]

@@ -2,13 +2,14 @@
 #![allow(clippy::type_complexity)]
 
 use pltx::{Kind, Reader, Source};
-use pyo3::exceptions::{PyKeyError, PyOSError, PyValueError};
+use pyo3::exceptions::{PyFileExistsError, PyKeyError, PyOSError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 
 fn err(e: std::io::Error) -> PyErr {
     match e.kind() {
         std::io::ErrorKind::InvalidData => PyValueError::new_err(e.to_string()),
+        std::io::ErrorKind::AlreadyExists => PyFileExistsError::new_err(e.to_string()),
         _ => PyOSError::new_err(e.to_string()),
     }
 }
@@ -293,12 +294,13 @@ fn floats(b: &[u8]) -> Vec<f64> {
 impl Writer {
     /// `catalog` is a JSON array of channel objects.
     #[new]
-    #[pyo3(signature = (path, catalog, created=None, segment_samples=1 << 20))]
+    #[pyo3(signature = (path, catalog, created=None, segment_samples=1 << 20, overwrite=false))]
     fn new(
         path: std::path::PathBuf,
         catalog: &str,
         created: Option<f64>,
         segment_samples: usize,
+        overwrite: bool,
     ) -> PyResult<Self> {
         let cat: Vec<serde_json::Value> =
             serde_json::from_str(catalog).map_err(|e| PyValueError::new_err(e.to_string()))?;
@@ -312,7 +314,12 @@ impl Writer {
             segment_samples,
             hint: true,
         };
-        let w = pltx::Writer::create(&path, &cat, &opts).map_err(err)?;
+        let w = if overwrite {
+            pltx::Writer::create(&path, &cat, &opts)
+        } else {
+            pltx::Writer::create_new(&path, &cat, &opts)
+        }
+        .map_err(err)?;
         Ok(Writer {
             w: Some(w),
             path,
@@ -352,7 +359,15 @@ impl Writer {
                 dry_run: false,
                 overview,
             };
-            pltx::finalize_with(&path, &opts).map(|f| f.size)
+            let f = pltx::finalize_with(&path, &opts)?;
+            // The writer committed everything, so finalize must not find a tail to drop.
+            if f.dropped > 0 {
+                return Err(std::io::Error::other(format!(
+                    "finalize dropped {} bytes the writer had written; the file is damaged",
+                    f.dropped
+                )));
+            }
+            Ok(f.size)
         })
         .map_err(err)
     }

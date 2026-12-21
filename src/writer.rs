@@ -78,58 +78,48 @@ pub struct Writer<W: Write> {
     root: Vec<(f64, f64, u64)>,
     dirs: Vec<u8>,
     segment_samples: usize,
+    /// Set after an error while writing: the output may hold a partial segment, so nothing more is written.
+    failed: bool,
 }
 
 impl Writer<BufWriter<File>> {
-    /// Create (or replace) the file at `path`.
+    /// Create (or replace) the file at `path`. The channels are checked before the file is touched.
     pub fn create(
         path: impl AsRef<Path>,
         channels: &[Value],
         opts: &WriterOptions,
     ) -> io::Result<Self> {
-        Writer::new(BufWriter::new(File::create(path)?), channels, opts)
+        let (head, bufs) = start(channels, opts)?;
+        Writer::with_head(BufWriter::new(File::create(path)?), head, bufs, opts)
+    }
+
+    /// Like [`Writer::create`], but fails if `path` already exists.
+    pub fn create_new(
+        path: impl AsRef<Path>,
+        channels: &[Value],
+        opts: &WriterOptions,
+    ) -> io::Result<Self> {
+        let (head, bufs) = start(channels, opts)?;
+        let f = File::options().write(true).create_new(true).open(path)?;
+        Writer::with_head(BufWriter::new(f), head, bufs, opts)
     }
 }
 
 impl<W: Write> Writer<W> {
     /// Start a file on `out`: writes the header, the catalog and the hint. `channels` are catalog entries (JSON
     /// objects with at least a unique `name`; see [`numeric_channel`] and [`can_channel`]).
-    pub fn new(mut out: W, channels: &[Value], opts: &WriterOptions) -> io::Result<Self> {
-        let parsed = parse_catalog(channels)?;
-        ensure(
-            !channels.is_empty(),
-            "a recording needs at least one channel",
-        )?;
-        ensure(
-            channels.iter().all(Value::is_object),
-            "catalog entries must be JSON objects",
-        )?;
-        let mut cat = channels.to_vec();
-        for e in cat.iter_mut().skip(1) {
-            e.as_object_mut().unwrap().remove("created");
-        }
-        if let Some(c) = opts.created {
-            ensure(c.is_finite(), "created must be a finite Unix time")?;
-            cat[0]["created"] = json!(c);
-        }
-        let catalog = make_block(&encode::zstd_frame(&serde_json::to_vec(&cat)?));
-        let mut head = b"PLTX".to_vec();
-        head.extend(3u32.to_le_bytes());
-        head.extend((catalog.len() as u32).to_le_bytes());
-        head.extend(catalog);
-        if opts.hint {
-            head.extend(HINT.as_bytes());
-        }
+    pub fn new(out: W, channels: &[Value], opts: &WriterOptions) -> io::Result<Self> {
+        let (head, bufs) = start(channels, opts)?;
+        Writer::with_head(out, head, bufs, opts)
+    }
+
+    fn with_head(
+        mut out: W,
+        head: Vec<u8>,
+        bufs: Vec<Buffer>,
+        opts: &WriterOptions,
+    ) -> io::Result<Self> {
         out.write_all(&head)?;
-        let bufs = parsed
-            .iter()
-            .map(|c| Buffer {
-                width: if c.kind == Kind::Can { CAN_WIDTH } else { 8 },
-                last: f64::NEG_INFINITY,
-                times: vec![],
-                values: vec![],
-            })
-            .collect();
         Ok(Self {
             out,
             at: head.len() as u64,
@@ -140,10 +130,19 @@ impl<W: Write> Writer<W> {
             root: vec![],
             dirs: vec![],
             segment_samples: opts.segment_samples.max(1),
+            failed: false,
         })
     }
 
+    fn alive(&self) -> io::Result<()> {
+        ensure(
+            !self.failed,
+            "the writer stopped after an earlier write error; the file is readable up to its last commit",
+        )
+    }
+
     fn check(&self, id: usize, width: usize, t: &[f64]) -> io::Result<()> {
+        self.alive()?;
         let b = self
             .bufs
             .get(id)
@@ -224,13 +223,19 @@ impl<W: Write> Writer<W> {
         self.buffered += n;
         if self.buffered >= self.segment_samples {
             // Commit only up to the time every channel has reached, so no channel is cut off from data it has not
-            // written yet. Until every channel has been written once, nothing is committed automatically.
+            // written yet. Until every channel has been written once, nothing is committed automatically, and a
+            // segment is written only once enough samples lie within that time.
             let horizon = self
                 .bufs
                 .iter()
                 .map(|b| b.last)
                 .fold(f64::INFINITY, f64::min);
-            if horizon > f64::NEG_INFINITY {
+            let ready: usize = self
+                .bufs
+                .iter()
+                .map(|b| b.times.partition_point(|&t| t <= horizon))
+                .sum();
+            if horizon > f64::NEG_INFINITY && ready >= self.segment_samples {
                 self.write_segment(horizon)?;
             }
         }
@@ -239,6 +244,7 @@ impl<W: Write> Writer<W> {
 
     /// Write everything buffered as one segment followed by a commit.
     pub fn commit(&mut self) -> io::Result<()> {
+        self.alive()?;
         self.write_segment(f64::INFINITY)
     }
 
@@ -254,8 +260,14 @@ impl<W: Write> Writer<W> {
         Ok((at, b.len() as u32))
     }
 
-    /// Write the buffered samples with times up to `upto` as one segment.
+    /// Write the buffered samples with times up to `upto` as one segment. After an error the writer is stopped.
     fn write_segment(&mut self, upto: f64) -> io::Result<()> {
+        let r = self.try_segment(upto);
+        self.failed |= r.is_err();
+        r
+    }
+
+    fn try_segment(&mut self, upto: f64) -> io::Result<()> {
         let cuts: Vec<usize> = self
             .bufs
             .iter()
@@ -264,6 +276,10 @@ impl<W: Write> Writer<W> {
         if cuts.iter().all(|&c| c == 0) {
             return Ok(());
         }
+        ensure(
+            self.root.len() < 2_796_202,
+            "too many commits for one file (2,796,202); use larger segments",
+        )?;
         let groups = self.bufs.len().div_ceil(64);
         let mut entries: Vec<Vec<u8>> = vec![vec![]; groups];
         let mut shared: HashMap<Vec<u64>, (u64, u32)> = HashMap::new();
@@ -305,6 +321,10 @@ impl<W: Write> Writer<W> {
         }
         let mut dir = Vec::with_capacity(12 * groups);
         for e in &entries {
+            ensure(
+                e.len() <= MAX_META,
+                "a segment's page index is larger than 16 MiB; use smaller segments",
+            )?;
             if e.is_empty() {
                 dir.extend([0u8; 12]);
             } else {
@@ -340,6 +360,13 @@ impl<W: Write> Writer<W> {
     /// Returns the output, flushed.
     pub fn finish(mut self) -> io::Result<W> {
         self.commit()?;
+        let r = self.finish_inner();
+        self.failed |= r.is_err();
+        r?;
+        Ok(self.out)
+    }
+
+    fn finish_inner(&mut self) -> io::Result<()> {
         let mut foot = Vec::with_capacity(36);
         let dir3 = !self.dirs.is_empty() && self.dirs.len() <= DIR3_MAX;
         let mut dir_len = 0;
@@ -365,9 +392,49 @@ impl<W: Write> Writer<W> {
         }
         foot.extend([0; 12]);
         self.emit(&make_block(&foot))?;
-        self.out.flush()?;
-        Ok(self.out)
+        self.out.flush()
     }
+}
+
+/// The header, catalog and hint of a new file, and one empty buffer per channel.
+fn start(channels: &[Value], opts: &WriterOptions) -> io::Result<(Vec<u8>, Vec<Buffer>)> {
+    let parsed = parse_catalog(channels)?;
+    ensure(
+        !channels.is_empty(),
+        "a recording needs at least one channel",
+    )?;
+    ensure(
+        channels.iter().all(Value::is_object),
+        "catalog entries must be JSON objects",
+    )?;
+    let mut cat = channels.to_vec();
+    for e in cat.iter_mut().skip(1) {
+        e.as_object_mut().unwrap().remove("created");
+    }
+    if let Some(c) = opts.created {
+        ensure(c.is_finite(), "created must be a finite Unix time")?;
+        cat[0]["created"] = json!(c);
+    }
+    let json = serde_json::to_vec(&cat)?;
+    ensure(json.len() <= MAX_META, "the catalog is larger than 16 MiB")?;
+    let catalog = make_block(&encode::zstd_frame(&json));
+    let mut head = b"PLTX".to_vec();
+    head.extend(3u32.to_le_bytes());
+    head.extend((catalog.len() as u32).to_le_bytes());
+    head.extend(catalog);
+    if opts.hint {
+        head.extend(HINT.as_bytes());
+    }
+    let bufs = parsed
+        .iter()
+        .map(|c| Buffer {
+            width: if c.kind == Kind::Can { CAN_WIDTH } else { 8 },
+            last: f64::NEG_INFINITY,
+            times: vec![],
+            values: vec![],
+        })
+        .collect();
+    Ok((head, bufs))
 }
 
 /// FORMAT.md's CAN data-frame profile: 29-bit IDs, known flag bits, canonical lengths.

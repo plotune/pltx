@@ -3,7 +3,7 @@
 use crate::format::*;
 use crate::source::{read_many, Source, Traffic};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::{Arc, Mutex};
 
@@ -229,8 +229,18 @@ impl<S: Source> Reader<S> {
             .map_err(|e| bad(format!("catalog is not valid JSON: {e}")))?;
         r.channels = parse_catalog(&cat)?;
         // A footer, then the newest commit, then the newest valid-looking commit further back.
-        if r.try_end(size, opt).is_ok() {
+        let mut broken = HashSet::new();
+        let first = r.try_end(size, opt, &mut broken);
+        if first.is_ok() {
             return Ok(r);
+        }
+        // A finished file whose footer is damaged is not a recording cut short: do not fall back to an older commit,
+        // which would silently hide the newest data (and let `finalize` cut it off).
+        if size >= data_start + FOOTER && &r.tail[r.tail.len() - 36..r.tail.len() - 32] == b"END3" {
+            let e = first.unwrap_err();
+            return Err(bad(format!(
+                "the file's footer or root index is damaged ({e}); run `pltx verify`"
+            )));
         }
         let mut hi = size;
         let mut first_error = None;
@@ -245,7 +255,7 @@ impl<S: Source> Reader<S> {
                 {
                     continue;
                 }
-                match r.try_end(lo + at as u64 + 40, opt) {
+                match r.try_end(lo + at as u64 + 40, opt, &mut broken) {
                     Ok(()) => {
                         (opt.warn)(&format!(
                             "ignoring {} bytes after the last commit (a recording in progress or cut short)",
@@ -266,14 +276,28 @@ impl<S: Source> Reader<S> {
         if let Some(e) = first_error {
             return Err(e);
         }
+        // The scan stopped at the limit, not at the start of the data.
+        if hi > data_start + FOOTER - 1 && size - hi >= limit {
+            return Err(bad(format!(
+                "no commit found in the last {} MiB of this remote file (a recording cut short or still being \
+                 written); download it and run `pltx finalize`",
+                limit >> 20
+            )));
+        }
         (opt.warn)("no commit found: the file holds a catalog but no readable data yet");
         r.end = data_start;
+        // The plain-text hint after the catalog belongs to the file, not to an incomplete tail.
+        let hint = crate::writer::HINT.as_bytes();
+        if size - data_start >= hint.len() as u64 && r.fetch(data_start, hint.len())? == hint {
+            r.end += hint.len() as u64;
+        }
         r.segments.clear();
         Ok(r)
     }
 
     /// Read the footer or commit chain that ends at `end`.
-    fn try_end(&mut self, end: u64, opt: &Options) -> io::Result<()> {
+    /// `bad` collects commit offsets whose chain is known to be broken, so a damaged file is opened in linear time.
+    fn try_end(&mut self, end: u64, opt: &Options, broken: &mut HashSet<u64>) -> io::Result<()> {
         ensure(end >= self.data_start + FOOTER, "file is truncated")?;
         let pos = end - FOOTER;
         let raw = self.fetch(pos, FOOTER as usize)?;
@@ -340,33 +364,43 @@ impl<S: Source> Reader<S> {
             let mut tail = tail;
             let mut pos = pos;
             self.floor = opt.live_since;
-            loop {
-                ensure(segments.len() < 2_796_202, "too many commits")?;
-                ensure(&tail[..4] == b"CMT3", "commit chain is broken")?;
-                let seg = Segment {
-                    start: f64_at(&tail, 4),
-                    end: f64_at(&tail, 12),
-                    dir: u64_at(&tail, 20),
-                };
-                if seg.end < self.floor {
-                    break;
+            let mut visited = vec![];
+            let walked = (|| -> io::Result<()> {
+                loop {
+                    visited.push(pos);
+                    ensure(!broken.contains(&pos), "commit chain is broken")?;
+                    ensure(segments.len() < 2_796_202, "too many commits")?;
+                    ensure(&tail[..4] == b"CMT3", "commit chain is broken")?;
+                    let seg = Segment {
+                        start: f64_at(&tail, 4),
+                        end: f64_at(&tail, 12),
+                        dir: u64_at(&tail, 20),
+                    };
+                    if seg.end < self.floor {
+                        break;
+                    }
+                    // The commit block directly follows its directory.
+                    ensure(
+                        seg.dir.checked_add(12 * groups) == Some(pos),
+                        "commit does not follow its directory",
+                    )?;
+                    segments.push(seg);
+                    let prev = u64_at(&tail, 28);
+                    if prev == 0 {
+                        break;
+                    }
+                    ensure(
+                        prev < pos && prev >= self.data_start,
+                        "commit chain is broken",
+                    )?;
+                    pos = prev;
+                    tail = content(&self.fetch(pos, FOOTER as usize)?, "commit")?.to_vec();
                 }
-                // The commit block directly follows its directory.
-                ensure(
-                    seg.dir + 12 * groups == pos,
-                    "commit does not follow its directory",
-                )?;
-                segments.push(seg);
-                let prev = u64_at(&tail, 28);
-                if prev == 0 {
-                    break;
-                }
-                ensure(
-                    prev < pos && prev >= self.data_start,
-                    "commit chain is broken",
-                )?;
-                pos = prev;
-                tail = content(&self.fetch(pos, FOOTER as usize)?, "commit")?.to_vec();
+                Ok(())
+            })();
+            if let Err(e) = walked {
+                broken.extend(visited);
+                return Err(e);
             }
             segments.reverse();
             self.finalized = false;
@@ -564,7 +598,7 @@ impl<S: Source> Reader<S> {
                 ensure(
                     t.0 >= self.data_start
                         && (5..=5 + count * 8).contains(&t.1)
-                        && t.0 + t.1 as u64 <= v.0
+                        && t.0.checked_add(t.1 as u64).is_some_and(|e| e <= v.0)
                         && v.1 >= 5
                         && v.0.checked_add(v.1 as u64).is_some_and(|e| e <= at),
                     "page is out of bounds",

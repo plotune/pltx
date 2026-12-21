@@ -180,6 +180,47 @@ fn fail<T>(msg: impl Into<String>) -> Res<T> {
     Err(Fail(msg.into(), Value::Null, 1))
 }
 
+/// A new output file, removed again unless the command succeeds. An existing file is never replaced.
+struct Output {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl Output {
+    fn claim(path: &std::path::Path) -> Res<Self> {
+        if path.to_string_lossy().contains("://") {
+            return fail("the output must be a local file");
+        }
+        match std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(_) => Ok(Self {
+                path: path.to_owned(),
+                keep: false,
+            }),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => fail(format!(
+                "{} already exists; choose another name or remove it first",
+                path.display()
+            )),
+            Err(e) => fail(format!("{}: {e}", path.display())),
+        }
+    }
+
+    fn keep(mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 struct Ctx {
     json: bool,
     quiet: bool,
@@ -187,11 +228,26 @@ struct Ctx {
 
 /// Run the command with these arguments (the first is the program name). Returns the exit code.
 pub fn run(args: Vec<OsString>) -> i32 {
+    let args_json = args.iter().skip(1).any(|a| a == "--json");
     let cli = match Cli::try_parse_from(args) {
         Ok(c) => c,
         Err(e) => {
             let _ = e.print();
-            return if e.use_stderr() { 2 } else { 0 };
+            if !e.use_stderr() {
+                return 0;
+            }
+            // Usage errors keep the --json promise: one JSON object on stdout.
+            if args_json {
+                let text = e.to_string();
+                let head = text.split("\n\n").next().unwrap_or("");
+                let msg = head
+                    .trim_start_matches("error: ")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let _ = writeln!(io::stdout(), "{}", json!({ "error": { "message": msg } }));
+            }
+            return 2;
         }
     };
     let ctx = Ctx {
@@ -594,7 +650,9 @@ fn read<S: Source>(
     let c = &r.channels()[id];
     let can = c.kind == Kind::Can;
     if let Some(path) = output {
+        let guard = Output::claim(path)?;
         let rows = export::write_csv(r, &[id], a, b, path)?;
+        guard.keep();
         if ctx.json {
             return emit(&json!({"channel": c.name, "output": path, "rows": rows}));
         }

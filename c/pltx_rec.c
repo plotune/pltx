@@ -20,21 +20,15 @@ typedef char pltx_needs_64_bit_double[sizeof(double) == 8 ? 1 : -1];
 
 /* ---- CRC32 (IEEE) ---- */
 
-static uint32_t crc_table(uint32_t c) {
-    int k;
-    for (k = 0; k < 8; k++) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-    return c;
-}
-
+/* Constant tables: they live in flash, need no start-up code and are safe to share between tasks and cores. */
 #ifdef PLTX_SMALL
-/* Small build: a 16-entry table (64 bytes) instead of 1 KiB, about half the speed. */
+/* 16 entries (64 bytes) instead of 256 (1 KiB), at about half the speed. */
 static const uint32_t crc_nib[16] = {0x00000000u, 0x1DB71064u, 0x3B6E20C8u, 0x26D930ACu, 0x76DC4190u, 0x6B6B51F4u,
                                      0x4DB26158u, 0x5005713Cu, 0xEDB88320u, 0xF00F9344u, 0xD6D6A3E8u, 0xCB61B38Cu,
                                      0x9B64C2B0u, 0x86D3D2D4u, 0xA00AE278u, 0xBDBDF21Cu};
 
 static uint32_t crc_update(uint32_t crc, const uint8_t *p, size_t n) {
     size_t i;
-    (void)crc_table;
     crc = ~crc;
     for (i = 0; i < n; i++) {
         crc = crc_nib[(crc ^ p[i]) & 15] ^ (crc >> 4);
@@ -44,17 +38,53 @@ static uint32_t crc_update(uint32_t crc, const uint8_t *p, size_t n) {
 }
 #define PLTX_STAGE 16
 #else
-/* A 256-entry table: 1 KiB of RAM, built on first use. */
-static uint32_t crc_tab[256];
-static int crc_ready = 0;
+static const uint32_t crc_tab[256] = {
+    0x00000000u, 0x77073096u, 0xEE0E612Cu, 0x990951BAu, 0x076DC419u, 0x706AF48Fu,
+    0xE963A535u, 0x9E6495A3u, 0x0EDB8832u, 0x79DCB8A4u, 0xE0D5E91Eu, 0x97D2D988u,
+    0x09B64C2Bu, 0x7EB17CBDu, 0xE7B82D07u, 0x90BF1D91u, 0x1DB71064u, 0x6AB020F2u,
+    0xF3B97148u, 0x84BE41DEu, 0x1ADAD47Du, 0x6DDDE4EBu, 0xF4D4B551u, 0x83D385C7u,
+    0x136C9856u, 0x646BA8C0u, 0xFD62F97Au, 0x8A65C9ECu, 0x14015C4Fu, 0x63066CD9u,
+    0xFA0F3D63u, 0x8D080DF5u, 0x3B6E20C8u, 0x4C69105Eu, 0xD56041E4u, 0xA2677172u,
+    0x3C03E4D1u, 0x4B04D447u, 0xD20D85FDu, 0xA50AB56Bu, 0x35B5A8FAu, 0x42B2986Cu,
+    0xDBBBC9D6u, 0xACBCF940u, 0x32D86CE3u, 0x45DF5C75u, 0xDCD60DCFu, 0xABD13D59u,
+    0x26D930ACu, 0x51DE003Au, 0xC8D75180u, 0xBFD06116u, 0x21B4F4B5u, 0x56B3C423u,
+    0xCFBA9599u, 0xB8BDA50Fu, 0x2802B89Eu, 0x5F058808u, 0xC60CD9B2u, 0xB10BE924u,
+    0x2F6F7C87u, 0x58684C11u, 0xC1611DABu, 0xB6662D3Du, 0x76DC4190u, 0x01DB7106u,
+    0x98D220BCu, 0xEFD5102Au, 0x71B18589u, 0x06B6B51Fu, 0x9FBFE4A5u, 0xE8B8D433u,
+    0x7807C9A2u, 0x0F00F934u, 0x9609A88Eu, 0xE10E9818u, 0x7F6A0DBBu, 0x086D3D2Du,
+    0x91646C97u, 0xE6635C01u, 0x6B6B51F4u, 0x1C6C6162u, 0x856530D8u, 0xF262004Eu,
+    0x6C0695EDu, 0x1B01A57Bu, 0x8208F4C1u, 0xF50FC457u, 0x65B0D9C6u, 0x12B7E950u,
+    0x8BBEB8EAu, 0xFCB9887Cu, 0x62DD1DDFu, 0x15DA2D49u, 0x8CD37CF3u, 0xFBD44C65u,
+    0x4DB26158u, 0x3AB551CEu, 0xA3BC0074u, 0xD4BB30E2u, 0x4ADFA541u, 0x3DD895D7u,
+    0xA4D1C46Du, 0xD3D6F4FBu, 0x4369E96Au, 0x346ED9FCu, 0xAD678846u, 0xDA60B8D0u,
+    0x44042D73u, 0x33031DE5u, 0xAA0A4C5Fu, 0xDD0D7CC9u, 0x5005713Cu, 0x270241AAu,
+    0xBE0B1010u, 0xC90C2086u, 0x5768B525u, 0x206F85B3u, 0xB966D409u, 0xCE61E49Fu,
+    0x5EDEF90Eu, 0x29D9C998u, 0xB0D09822u, 0xC7D7A8B4u, 0x59B33D17u, 0x2EB40D81u,
+    0xB7BD5C3Bu, 0xC0BA6CADu, 0xEDB88320u, 0x9ABFB3B6u, 0x03B6E20Cu, 0x74B1D29Au,
+    0xEAD54739u, 0x9DD277AFu, 0x04DB2615u, 0x73DC1683u, 0xE3630B12u, 0x94643B84u,
+    0x0D6D6A3Eu, 0x7A6A5AA8u, 0xE40ECF0Bu, 0x9309FF9Du, 0x0A00AE27u, 0x7D079EB1u,
+    0xF00F9344u, 0x8708A3D2u, 0x1E01F268u, 0x6906C2FEu, 0xF762575Du, 0x806567CBu,
+    0x196C3671u, 0x6E6B06E7u, 0xFED41B76u, 0x89D32BE0u, 0x10DA7A5Au, 0x67DD4ACCu,
+    0xF9B9DF6Fu, 0x8EBEEFF9u, 0x17B7BE43u, 0x60B08ED5u, 0xD6D6A3E8u, 0xA1D1937Eu,
+    0x38D8C2C4u, 0x4FDFF252u, 0xD1BB67F1u, 0xA6BC5767u, 0x3FB506DDu, 0x48B2364Bu,
+    0xD80D2BDAu, 0xAF0A1B4Cu, 0x36034AF6u, 0x41047A60u, 0xDF60EFC3u, 0xA867DF55u,
+    0x316E8EEFu, 0x4669BE79u, 0xCB61B38Cu, 0xBC66831Au, 0x256FD2A0u, 0x5268E236u,
+    0xCC0C7795u, 0xBB0B4703u, 0x220216B9u, 0x5505262Fu, 0xC5BA3BBEu, 0xB2BD0B28u,
+    0x2BB45A92u, 0x5CB36A04u, 0xC2D7FFA7u, 0xB5D0CF31u, 0x2CD99E8Bu, 0x5BDEAE1Du,
+    0x9B64C2B0u, 0xEC63F226u, 0x756AA39Cu, 0x026D930Au, 0x9C0906A9u, 0xEB0E363Fu,
+    0x72076785u, 0x05005713u, 0x95BF4A82u, 0xE2B87A14u, 0x7BB12BAEu, 0x0CB61B38u,
+    0x92D28E9Bu, 0xE5D5BE0Du, 0x7CDCEFB7u, 0x0BDBDF21u, 0x86D3D2D4u, 0xF1D4E242u,
+    0x68DDB3F8u, 0x1FDA836Eu, 0x81BE16CDu, 0xF6B9265Bu, 0x6FB077E1u, 0x18B74777u,
+    0x88085AE6u, 0xFF0F6A70u, 0x66063BCAu, 0x11010B5Cu, 0x8F659EFFu, 0xF862AE69u,
+    0x616BFFD3u, 0x166CCF45u, 0xA00AE278u, 0xD70DD2EEu, 0x4E048354u, 0x3903B3C2u,
+    0xA7672661u, 0xD06016F7u, 0x4969474Du, 0x3E6E77DBu, 0xAED16A4Au, 0xD9D65ADCu,
+    0x40DF0B66u, 0x37D83BF0u, 0xA9BCAE53u, 0xDEBB9EC5u, 0x47B2CF7Fu, 0x30B5FFE9u,
+    0xBDBDF21Cu, 0xCABAC28Au, 0x53B39330u, 0x24B4A3A6u, 0xBAD03605u, 0xCDD70693u,
+    0x54DE5729u, 0x23D967BFu, 0xB3667A2Eu, 0xC4614AB8u, 0x5D681B02u, 0x2A6F2B94u,
+    0xB40BBE37u, 0xC30C8EA1u, 0x5A05DF1Bu, 0x2D02EF8Du};
 
 static uint32_t crc_update(uint32_t crc, const uint8_t *p, size_t n) {
     size_t i;
-    if (!crc_ready) {
-        uint32_t k;
-        for (k = 0; k < 256; k++) crc_tab[k] = crc_table(k);
-        crc_ready = 1;
-    }
     crc = ~crc;
     for (i = 0; i < n; i++) crc = crc_tab[(crc ^ p[i]) & 0xff] ^ (crc >> 8);
     return ~crc;
@@ -515,6 +545,7 @@ static int end_segment(pltx_rec *r) {
     commit_at = r->at;
     if (block(r, commit_block, &c, NULL, NULL)) return -1;
     r->prev_commit = commit_at;
+    r->commits++;
     r->rounds = 0;
     return 0;
 }
@@ -524,6 +555,43 @@ static pltx_status fail(pltx_rec *r, pltx_status e) {
     return e;
 }
 
+/* Well-formed UTF-8: no overlong forms, no surrogates, nothing above U+10FFFF. The catalog is JSON text. */
+static int utf8_ok(const char *t) {
+    const uint8_t *p = (const uint8_t *)t;
+    while (*p) {
+        uint32_t c = *p++, min;
+        int more;
+        if (c < 0x80) continue;
+        if ((c & 0xE0) == 0xC0) {
+            more = 1;
+            min = 0x80;
+            c &= 0x1F;
+        } else if ((c & 0xF0) == 0xE0) {
+            more = 2;
+            min = 0x800;
+            c &= 0x0F;
+        } else if ((c & 0xF8) == 0xF0) {
+            more = 3;
+            min = 0x10000;
+            c &= 0x07;
+        } else {
+            return 0;
+        }
+        while (more--) {
+            if ((*p & 0xC0) != 0x80) return 0;
+            c = (c << 6) | (*p++ & 0x3Fu);
+        }
+        if (c < min || c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF)) return 0;
+    }
+    return 1;
+}
+
+/* Finite without relying on floating-point compares, which -ffast-math may remove. */
+static int finite(double d) { return (bits(d) & 0x7FF0000000000000u) != 0x7FF0000000000000u; }
+
+/* FORMAT.md allows at most this many entries in the root index. */
+#define PLTX_MAX_SEGMENTS 2796202u
+
 /* ---- public API ---- */
 
 pltx_status pltx_rec_open(pltx_rec *r, pltx_write_fn write, void *user, const pltx_channel *channels, uint32_t count,
@@ -531,14 +599,18 @@ pltx_status pltx_rec_open(pltx_rec *r, pltx_write_fn write, void *user, const pl
     catalog_ctx c;
     catalog_frame_ctx f;
     uint32_t i, j, cat_len;
-    if (!r || !write || !channels || count < 1 || count > PLTX_MAX_CHANNELS) return PLTX_E_ARG;
+    if (!r) return PLTX_E_ARG;
     memset(r, 0, sizeof *r);
+    if (!write || !channels || count < 1 || count > PLTX_MAX_CHANNELS) return fail(r, PLTX_E_ARG);
+    /* created is Unix seconds: refuse non-finite values and values far beyond year 5000 (e.g. microseconds). */
+    if (created >= 0 && (!finite(created) || created > 1e11)) return fail(r, PLTX_E_ARG);
     r->write = write;
     r->user = user;
     r->channels = count;
     r->last_time = -1.0 / 0.0;
     for (i = 0; i < count; i++) {
-        if (!channels[i].name || !channels[i].name[0]) return fail(r, PLTX_E_ARG);
+        if (!channels[i].name || !channels[i].name[0] || !utf8_ok(channels[i].name)) return fail(r, PLTX_E_ARG);
+        if (channels[i].unit && !utf8_ok(channels[i].unit)) return fail(r, PLTX_E_ARG);
         if (channels[i].type != PLTX_INT16 && (channels[i].type != PLTX_FLOAT32 || PLTX_SLOT < 4))
             return fail(r, PLTX_E_ARG);
         for (j = 0; j < i; j++)
@@ -561,9 +633,9 @@ pltx_status pltx_rec_open(pltx_rec *r, pltx_write_fn write, void *user, const pl
 
 pltx_status pltx_rec_row(pltx_rec *r, double time, const int16_t *int16_values, const float *float_values) {
     uint32_t ch;
-    if (!r) return PLTX_E_ARG;
+    if (!r || !r->write) return PLTX_E_ARG;
     if (r->status) return PLTX_E_STOPPED;
-    if (!(time - time == 0.0) || time < r->last_time) return PLTX_E_TIME;
+    if (!finite(time) || time < r->last_time) return PLTX_E_TIME;
     for (ch = 0; ch < r->channels; ch++) {
         uint8_t *p = r->values + ((size_t)r->fill * r->channels + ch) * PLTX_SLOT;
         if (r->type[ch] == PLTX_FLOAT32) {
@@ -577,6 +649,7 @@ pltx_status pltx_rec_row(pltx_rec *r, double time, const int16_t *int16_values, 
     r->times[r->fill++] = time;
     r->last_time = time;
     if (r->fill == PLTX_PAGE) {
+        if (r->rounds == PLTX_ROUNDS - 1 && r->commits >= PLTX_MAX_SEGMENTS) return fail(r, PLTX_E_FULL);
         if (write_round(r)) return fail(r, PLTX_E_WRITE);
         if (r->rounds == PLTX_ROUNDS && end_segment(r)) return fail(r, PLTX_E_WRITE);
     }
@@ -584,8 +657,9 @@ pltx_status pltx_rec_row(pltx_rec *r, double time, const int16_t *int16_values, 
 }
 
 pltx_status pltx_rec_commit(pltx_rec *r) {
-    if (!r) return PLTX_E_ARG;
+    if (!r || !r->write) return PLTX_E_ARG;
     if (r->status) return PLTX_E_STOPPED;
+    if ((r->fill || r->rounds) && r->commits >= PLTX_MAX_SEGMENTS) return fail(r, PLTX_E_FULL);
     if (r->fill && write_round(r)) return fail(r, PLTX_E_WRITE);
     if (end_segment(r)) return fail(r, PLTX_E_WRITE);
     return PLTX_OK;

@@ -176,3 +176,134 @@ fn writer_refuses_bad_input() {
     )
     .is_err());
 }
+
+/// Fails every write once `left` bytes have been written.
+struct Breaks {
+    left: usize,
+}
+
+impl std::io::Write for Breaks {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if b.len() > self.left {
+            return Err(std::io::Error::other("disk full"));
+        }
+        self.left -= b.len();
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn writer_stops_after_a_write_error() {
+    let ch = [numeric_channel("a", None)];
+    let opts = WriterOptions {
+        segment_samples: 10,
+        ..Default::default()
+    };
+    let mut w = Writer::new(Breaks { left: 400 }, &ch, &opts).unwrap();
+    let mut failed = false;
+    for i in 0..1000 {
+        if w.push(0, i as f64, i as f64).is_err() {
+            failed = true;
+            break;
+        }
+    }
+    assert!(failed);
+    let e = w.push(0, 2000.0, 0.0).unwrap_err().to_string();
+    assert!(e.contains("earlier write error"), "{e}");
+    assert!(w.commit().is_err());
+    assert!(w.finish().is_err());
+}
+
+#[test]
+fn auto_commit_waits_for_enough_samples_below_the_horizon() {
+    let ch = [numeric_channel("fast", None), numeric_channel("slow", None)];
+    let opts = WriterOptions {
+        segment_samples: 1000,
+        ..Default::default()
+    };
+    let mut w = Writer::new(vec![], &ch, &opts).unwrap();
+    // The slow channel lags far behind: every push of the fast one is over the threshold, but only a few samples
+    // lie within the time both channels reached, so no tiny segments may be written.
+    w.push(1, 0.0, 0.0).unwrap();
+    for i in 0..5000 {
+        w.push(0, i as f64 / 1000.0, 0.0).unwrap();
+    }
+    for i in 1..=5 {
+        w.push(1, i as f64, 0.0).unwrap();
+    }
+    let r = Reader::open(Bytes(w.finish().unwrap())).unwrap();
+    assert!(r.segments().len() <= 6, "{} segments", r.segments().len());
+}
+
+#[test]
+fn a_catalog_with_its_hint_and_no_commit_verifies() {
+    let ch = [numeric_channel("a", None)];
+    let w = Writer::new(vec![], &ch, &WriterOptions::default()).unwrap();
+    let file = w.finish().unwrap();
+    let at = file
+        .windows(HINT.len())
+        .position(|x| x == HINT.as_bytes())
+        .unwrap();
+    let head = file[..at + HINT.len()].to_vec();
+    let r = Reader::open(Bytes(head.clone())).unwrap();
+    assert_eq!(r.ignored_tail(), 0);
+    assert!(verify(Bytes(head)).ok());
+}
+
+#[test]
+fn a_damaged_footer_is_an_error_not_an_older_commit() {
+    let (mut file, _) = sample(1000);
+    // The root block sits just before the 40-byte footer; break a byte inside it.
+    let n = file.len();
+    file[n - 50] ^= 0xff;
+    let e = Reader::open(Bytes(file)).err().unwrap().to_string();
+    assert!(e.contains("damaged"), "{e}");
+}
+
+#[test]
+fn stats_mean_survives_huge_values() {
+    let ch = [numeric_channel("a", None)];
+    let mut w = Writer::new(vec![], &ch, &WriterOptions::default()).unwrap();
+    for i in 0..10 {
+        w.push(0, i as f64, 1e308).unwrap();
+    }
+    let r = Reader::open(Bytes(w.finish().unwrap())).unwrap();
+    let s = pltx::stats(&r, 0, f64::NEG_INFINITY, f64::INFINITY).unwrap();
+    assert_eq!(s.mean, Some(1e308));
+}
+
+#[test]
+fn stored_overview_matches_a_scan() {
+    let (file, _) = sample(1000);
+    let path = std::env::temp_dir().join(format!("pltx-ovscan-{}.pltx", std::process::id()));
+    std::fs::write(&path, &file).unwrap();
+    finalize(&path, false).unwrap();
+    let r = Reader::open(Bytes(std::fs::read(&path).unwrap())).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    // The same recording without an overview: answered by reading every sample.
+    let raw = Reader::open(Bytes(file)).unwrap();
+    let (lo, hi) = r.span().unwrap();
+    for count in [1024, 512, 256, 1] {
+        for id in 0..3 {
+            let idx = pltx::overview(&r, id, lo, hi, count, false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(idx.source, pltx::OverviewSource::Index);
+            let scan = pltx::overview(&raw, id, lo, hi, count, true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(scan.source, pltx::OverviewSource::Scan);
+            assert_eq!(
+                idx.bins.len(),
+                scan.bins.len(),
+                "channel {id}, {count} bins"
+            );
+            for (a, b) in idx.bins.iter().zip(&scan.bins) {
+                assert_eq!(a, b);
+            }
+        }
+    }
+}

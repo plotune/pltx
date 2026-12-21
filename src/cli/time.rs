@@ -33,9 +33,32 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 
 /// YYYY-MM-DD, optionally followed by T or space, HH:MM[:SS[.fff]] and Z or ±HH:MM. No zone means UTC.
 pub fn iso_to_unix(s: &str) -> Option<f64> {
-    let num = |a: &str| a.parse::<i64>().ok();
+    if !s.is_ascii() || s.len() < 10 {
+        return None;
+    }
+    let num = |a: &str| {
+        a.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| a.parse::<i64>().ok())
+            .flatten()
+    };
     let (y, m, d) = (num(&s[0..4])?, num(&s[5..7])?, num(&s[8..10])?);
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let month_days = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if !(1..=12).contains(&m) || d < 1 || d > month_days[m as usize - 1] {
         return None;
     }
     let mut secs = days_from_civil(y, m, d) as f64 * 86400.0;
@@ -109,5 +132,12 @@ mod tests {
         assert_eq!(iso(1767225601.5), "2026-01-01T00:00:01.500Z");
         assert_eq!(parse("10", 100.0, false), Ok(110.0));
         assert!(parse("2026-01-01", 100.0, false).is_err());
+        assert_eq!(iso_to_unix("2026-02-30"), None);
+        assert_eq!(iso_to_unix("2026-04-31"), None);
+        assert!(iso_to_unix("2024-02-29").is_some());
+        assert_eq!(iso_to_unix("+026-01-01"), None);
+        // Non-ASCII input must not panic on a byte boundary.
+        assert!(parse("2026-0é-01T00:00:00Z", 0.0, true).is_err());
+        assert!(parse("20é6-01-01", 0.0, true).is_err());
     }
 }

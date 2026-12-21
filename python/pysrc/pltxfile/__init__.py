@@ -132,17 +132,25 @@ class Writer:
     Samples go to the file in segments; each ends with a commit, so a file cut short stays readable
     up to its last commit. Times must not decrease within a channel, and after a commit no channel
     may go back before the latest committed time. close() writes the root index and, by default,
-    a 1,024-bin overview; using the writer in a with block closes it.
+    a 1,024-bin overview; using the writer in a with block closes it. An existing file is not replaced
+    unless overwrite is true.
     """
 
-    def __init__(self, path, channels, created: float | None = None, segment_samples: int = 1 << 20):
+    def __init__(
+        self,
+        path,
+        channels,
+        created: float | None = None,
+        segment_samples: int = 1 << 20,
+        overwrite: bool = False,
+    ):
         # Entries from File.channels carry None and [] for absent fields; leave those out of the catalog.
         cat = [
             {k: v for k, v in c.items() if v is not None and v != []} if isinstance(c, dict) else {"name": str(c)}
             for c in channels
         ]
         self._kinds = {c["name"]: c.get("kind", "numeric") for c in cat}
-        self._w = _pltxfile.Writer(str(path), json.dumps(cat), created, segment_samples)
+        self._w = _pltxfile.Writer(str(path), json.dumps(cat), created, segment_samples, overwrite)
 
     def write(self, name: str, times, values) -> None:
         """Append samples to a numeric channel. times and values are sequences or arrays of equal length."""

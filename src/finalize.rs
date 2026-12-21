@@ -139,7 +139,14 @@ pub fn finalize_with(path: impl AsRef<Path>, opts: &FinalizeOptions) -> io::Resu
             foot.extend(at.to_le_bytes());
             foot.extend(len.to_le_bytes());
         }
-        None => foot.extend([0; 12]),
+        // A finalized file followed by stray bytes keeps the overview it already has.
+        None => match r.overview_ref().filter(|&(at, len)| at + len as u64 <= end) {
+            Some((at, len)) => {
+                foot.extend(at.to_le_bytes());
+                foot.extend((len as u32).to_le_bytes());
+            }
+            None => foot.extend([0; 12]),
+        },
     }
     if done && ovr.is_none() {
         // Nothing to add after all (no finite numeric samples).
@@ -254,27 +261,8 @@ impl Binner {
         }
     }
 
-    fn edge(&self, k: usize) -> f64 {
-        self.lo + (self.hi - self.lo) * k as f64 / self.bins as f64
-    }
-
-    fn bin(&self, t: f64) -> usize {
-        if self.hi <= self.lo {
-            return self.bins - 1;
-        }
-        let mut k = (((t - self.lo) / (self.hi - self.lo)) * self.bins as f64) as usize;
-        k = k.min(self.bins - 1);
-        while k > 0 && t < self.edge(k) {
-            k -= 1;
-        }
-        while k + 1 < self.bins && t >= self.edge(k + 1) {
-            k += 1;
-        }
-        k
-    }
-
     fn add(&mut self, t: f64, v: f64) {
-        let k = self.bin(t);
+        let k = crate::analysis::bin_of(t, self.lo, self.hi, self.bins);
         let s = (self.n, t, v);
         if self.cur != Some(k) {
             self.flush();

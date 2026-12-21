@@ -127,8 +127,8 @@ Measured with 8 int16 channels at 1 kHz (synthetic data):
 | --- | --- |
 | File size for one hour, slow signals with a few counts of noise (x86-64) | 40.9 MB |
 | File size for one hour, random 16-bit values (worst case, x86-64) | 68.3 MB |
-| RAM on an emulated Cortex-M4: writer state + CRC table + deepest stack, write function included | 8,248 + 1,024 + at most 480 bytes |
-| The same with `PLTX_SMALL` (CRC table in flash, 64 bytes) | 8,248 + at most 424 bytes |
+| RAM on an emulated Cortex-M4: writer state + deepest stack, write function included (CRC table is constant data in flash) | 8,248 + at most 480 bytes |
+| The same with `PLTX_SMALL` (64-byte CRC table instead of 1 KiB) | 8,248 + at most 432 bytes |
 | Writer code size, Cortex-M4 / ESP32-S3 (`-Os`) | 3.3 KB / 3.4 KB |
 | Reading 10 s of one channel from a local S3-compatible server after `pltx finalize` | 4 requests, 343 KB |
 

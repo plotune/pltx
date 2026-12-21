@@ -19,16 +19,20 @@ fn net(msg: impl Into<String>) -> io::Error {
 
 /// A URL safe to show: scheme, host and path, without query string, fragment or user info.
 pub fn display_url(url: &str) -> String {
-    let base = url.split(['?', '#']).next().unwrap_or("");
-    match base.split_once("://") {
-        Some((scheme, rest)) => {
-            let rest = rest
-                .rsplit_once('@')
-                .filter(|(u, _)| !u.contains('/'))
-                .map_or(rest, |(_, h)| h);
-            format!("{scheme}://{rest}")
-        }
-        None => base.to_owned(),
+    let (scheme, rest) = match url.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme), rest),
+        None => (None, url),
+    };
+    // Drop user info first: a password may itself contain '?' or '#'.
+    let path_at = rest.find('/').unwrap_or(rest.len());
+    let rest = match rest[..path_at].rfind('@') {
+        Some(at) => &rest[at + 1..],
+        None => rest,
+    };
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    match scheme {
+        Some(scheme) => format!("{scheme}://{rest}"),
+        None => rest.to_owned(),
     }
 }
 
@@ -96,8 +100,7 @@ impl Http {
             return Err(net(format!("{}: server sent an unexpected range", h.shown)));
         }
         h.size = size;
-        // Weak ETags cannot be used with If-Match.
-        h.etag = etag.filter(|e| !e.starts_with("W/"));
+        h.etag = etag;
         h.first = body;
         Ok(h)
     }
@@ -187,7 +190,9 @@ impl Source for Http {
         if len == 0 {
             return Ok(vec![]);
         }
-        let (status, range, etag, body) = self.get(at, len as u64, self.etag.as_deref())?;
+        // Every ETag is compared below; only a strong one can be sent as If-Match.
+        let strong = self.etag.as_deref().filter(|e| !e.starts_with("W/"));
+        let (status, range, etag, body) = self.get(at, len as u64, strong)?;
         let (a, b, size) = self.check(status, range.as_deref())?;
         if size != self.size || (self.etag.is_some() && etag != self.etag) {
             return Err(net(format!(
@@ -331,13 +336,34 @@ pub fn presign(
             )
         }
         None => {
-            let host = match cfg.region.as_str() {
-                "us-east-1" => format!("{bucket}.s3.amazonaws.com"),
-                r => format!("{bucket}.s3.{r}.amazonaws.com"),
+            let r = cfg.region.as_str();
+            let region = match r {
+                "us-east-1" => "s3.amazonaws.com".to_owned(),
+                r => format!("s3.{r}.amazonaws.com"),
             };
-            ("https".into(), host, format!("/{}", encode(key, true)))
+            if bucket.contains('.') {
+                // A dotted bucket breaks the TLS certificate of the virtual host: use path style.
+                ensure_host(&region)?;
+                (
+                    "https".into(),
+                    region,
+                    format!("/{}/{}", encode(bucket, false), encode(key, true)),
+                )
+            } else {
+                let host = format!("{bucket}.{region}");
+                ensure_host(&host)?;
+                ("https".into(), host, format!("/{}", encode(key, true)))
+            }
         }
     };
+    if !bucket_ok(bucket) {
+        return Err(net(
+            "S3 bucket names are 3 to 63 characters of a-z, 0-9, '.' and '-', starting and ending with a letter or digit",
+        ));
+    }
+    if region_bad(&cfg.region) {
+        return Err(net("the S3 region may only hold a-z, 0-9 and '-'"));
+    }
     let (date, stamp) = amz_date(now);
     let scope = format!("{date}/{}/s3/aws4_request", cfg.region);
     let mut q = vec![
@@ -372,6 +398,23 @@ pub fn presign(
     Ok(format!(
         "{scheme}://{host}{path}?{query}&X-Amz-Signature={sig}"
     ))
+}
+
+fn bucket_ok(b: &str) -> bool {
+    let bytes = b.as_bytes();
+    (3..=63).contains(&bytes.len())
+        && bytes
+            .iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b".-".contains(c))
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+}
+
+fn region_bad(region: &str) -> bool {
+    region.is_empty()
+        || !region
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
 }
 
 fn ensure_host(h: &str) -> io::Result<()> {
@@ -425,5 +468,47 @@ mod tests {
             scrub("failed X-Amz-Signature=abc now", "zzz"),
             "failed [redacted] now"
         );
+    }
+
+    #[test]
+    fn user_info_with_query_characters_is_hidden() {
+        assert_eq!(
+            display_url("https://u:p?a#b@h.example/f.pltx?q"),
+            "https://h.example/f.pltx"
+        );
+        assert_eq!(
+            display_url("https://h.example/a@b/f.pltx"),
+            "https://h.example/a@b/f.pltx"
+        );
+    }
+
+    #[test]
+    fn bad_buckets_and_regions_are_refused() {
+        let cfg = S3Config {
+            access_key: "k".into(),
+            secret_key: "s".into(),
+            region: "eu-west-1".into(),
+            ..Default::default()
+        };
+        for b in ["ab", "Bucket", "evil.com/x", "a@b.example", "-abc", "abc-"] {
+            assert!(presign(&cfg, b, "f", UNIX_EPOCH, 60).is_err(), "{b}");
+        }
+        assert!(bucket_ok("my.bucket-1"));
+        let t = UNIX_EPOCH;
+        let url = presign(&cfg, "my.bucket", "f.pltx", t, 60).unwrap();
+        assert!(
+            url.starts_with("https://s3.eu-west-1.amazonaws.com/my.bucket/f.pltx?"),
+            "{url}"
+        );
+        let url = presign(&cfg, "mybucket", "f.pltx", t, 60).unwrap();
+        assert!(
+            url.starts_with("https://mybucket.s3.eu-west-1.amazonaws.com/f.pltx?"),
+            "{url}"
+        );
+        let bad = S3Config {
+            region: "eu.evil.com/".into(),
+            ..cfg
+        };
+        assert!(presign(&bad, "mybucket", "f.pltx", t, 60).is_err());
     }
 }

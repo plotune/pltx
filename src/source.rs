@@ -193,8 +193,14 @@ pub(crate) fn read_many<S: Source + ?Sized>(
         groups.iter().map(fetch).collect()
     };
     let mut out = vec![Vec::new(); wants.len()];
-    for ((s, _, g), buf) in groups.iter().zip(bufs) {
+    for ((s, e, g), buf) in groups.iter().zip(bufs) {
         let buf = buf?;
+        if buf.len() as u64 != e - s {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the source returned fewer bytes than asked",
+            ));
+        }
         for &i in g {
             let at = (wants[i].0 - s) as usize;
             out[i] = buf[at..at + wants[i].1].to_vec();

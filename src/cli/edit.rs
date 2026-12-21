@@ -16,19 +16,6 @@ struct Series {
 /// Samples per segment when a command writes a whole file at once.
 const CHUNK: usize = 1 << 20;
 
-fn check_output(path: &Path) -> Res<()> {
-    if path.to_string_lossy().contains("://") {
-        return fail("the output must be a local file");
-    }
-    if path.exists() {
-        return fail(format!(
-            "{} already exists; choose another name or remove it first",
-            path.display()
-        ));
-    }
-    Ok(())
-}
-
 fn widths(catalog: &[Value]) -> Res<Vec<usize>> {
     Ok(crate::parse_catalog(catalog)?
         .iter()
@@ -223,9 +210,11 @@ fn unhex(s: &str, line: usize) -> Res<Vec<u8>> {
 /// Read a CSV file in one of the layouts `export` and `read` write: `time,value`, `channel,time,value`,
 /// `time,id,bus,flags,len,data` (CAN), or a wide table with a time column and one column per channel.
 pub fn import(ctx: &Ctx, input: &Path, name: Option<&str>, out: &Path, overview: bool) -> Res<i32> {
-    check_output(out)?;
+    let guard = super::Output::claim(out)?;
     let text = std::fs::read_to_string(input)
         .map_err(|e| Fail(format!("{}: {e}", input.display()), Value::Null, 1))?;
+    // Spreadsheet programs often start a CSV file with a byte-order mark.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let mut lines = text
         .lines()
         .enumerate()
@@ -341,7 +330,9 @@ pub fn import(ctx: &Ctx, input: &Path, name: Option<&str>, out: &Path, overview:
         .collect();
     let mut wr = writer(out, &catalog, None)?;
     let n = write_all(&mut wr, &widths, &series)?;
-    done(ctx, wr, out, catalog.len(), n, overview)
+    let code = done(ctx, wr, out, catalog.len(), n, overview)?;
+    guard.keep();
+    Ok(code)
 }
 
 /// Stable sort of a series by time (equal times keep their order).
@@ -371,7 +362,7 @@ pub fn cut<S: Source>(
     out: &Path,
     overview: bool,
 ) -> Res<i32> {
-    check_output(out)?;
+    let guard = super::Output::claim(out)?;
     let ids: Vec<usize> = if names.is_empty() {
         (0..r.channels().len()).collect()
     } else {
@@ -397,7 +388,9 @@ pub fn cut<S: Source>(
         }
         wr.commit()?;
     }
-    done(ctx, wr, out, ids.len(), total, overview)
+    let code = done(ctx, wr, out, ids.len(), total, overview)?;
+    guard.keep();
+    Ok(code)
 }
 
 // ---- merge ----
@@ -405,7 +398,7 @@ pub fn cut<S: Source>(
 /// Combine several files into one. Channels are matched by name; their samples are merged in time order, and at
 /// equal times the earlier input comes first.
 pub fn merge(ctx: &Ctx, inputs: &[String], out: &Path, overview: bool) -> Res<i32> {
-    check_output(out)?;
+    let guard = super::Output::claim(out)?;
     if inputs.len() < 2 {
         return fail("merge needs at least two input files");
     }
@@ -492,5 +485,7 @@ pub fn merge(ctx: &Ctx, inputs: &[String], out: &Path, overview: bool) -> Res<i3
         wr.commit()?;
         lo = hi;
     }
-    done(ctx, wr, out, catalog.len(), total, overview)
+    let code = done(ctx, wr, out, catalog.len(), total, overview)?;
+    guard.keep();
+    Ok(code)
 }

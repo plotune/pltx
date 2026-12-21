@@ -20,7 +20,7 @@ pub fn stats<S: Source>(r: &Reader<S>, id: usize, a: f64, b: f64) -> io::Result<
         r.channels().get(id).map(|c| c.kind) == Some(Kind::Numeric),
         "statistics need a numeric channel",
     )?;
-    let (mut n, mut bad, mut sum, mut c) = (0u64, 0u64, 0f64, 0f64);
+    let (mut n, mut bad, mut sum, mut c, mut run) = (0u64, 0u64, 0f64, 0f64, 0f64);
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     r.pages(id, a, b, |p| {
         for v in floats(&p.values) {
@@ -31,11 +31,16 @@ pub fn stats<S: Source>(r: &Reader<S>, id: usize, a: f64, b: f64) -> io::Result<
             n += 1;
             lo = lo.min(v);
             hi = hi.max(v);
-            // Kahan summation keeps the mean exact enough for long recordings.
-            let y = v - c;
-            let t = sum + y;
-            c = (t - sum) - y;
+            // Neumaier summation keeps the mean exact enough for long recordings; the running mean
+            // takes over when the sum overflows (values near the f64 limit).
+            let t = sum + v;
+            c += if sum.abs() >= v.abs() {
+                (sum - t) + v
+            } else {
+                (v - t) + sum
+            };
             sum = t;
+            run += (v - run) / n as f64;
         }
         Ok(true)
     })?;
@@ -45,7 +50,11 @@ pub fn stats<S: Source>(r: &Reader<S>, id: usize, a: f64, b: f64) -> io::Result<
         non_finite: bad,
         min: some(lo),
         max: some(hi),
-        mean: some(sum / n as f64),
+        mean: some(if (sum + c).is_finite() {
+            (sum + c) / n as f64
+        } else {
+            run
+        }),
     })
 }
 
@@ -75,24 +84,44 @@ pub struct Overview {
     pub bins: Vec<Bin>,
 }
 
-/// Fold (time, value) points into `count` equal bins over [a, b]. The last bin includes b.
+/// Left edge of bin `k` when [lo, hi] is cut into `bins` equal bins. Writers and readers share this so the
+/// stored overview and a scan put every sample in the same bin.
+pub(crate) fn edge(lo: f64, hi: f64, bins: usize, k: usize) -> f64 {
+    if k >= bins {
+        return hi;
+    }
+    lo + (hi - lo) * k as f64 / bins as f64
+}
+
+/// The bin of time `t` in [lo, hi] cut into `bins` equal bins: left edge included, right edge excluded except at hi.
+pub(crate) fn bin_of(t: f64, lo: f64, hi: f64, bins: usize) -> usize {
+    if hi <= lo || bins <= 1 {
+        return 0;
+    }
+    let mut k = ((((t - lo) / (hi - lo)) * bins as f64) as usize).min(bins - 1);
+    while k > 0 && t < edge(lo, hi, bins, k) {
+        k -= 1;
+    }
+    while k + 1 < bins && t >= edge(lo, hi, bins, k + 1) {
+        k += 1;
+    }
+    k
+}
+
+/// Fold (time, value) points into `count` bins over [a, b]; `bin` gives each point's bin.
 fn fold(
     points: impl Iterator<Item = (f64, f64)>,
     a: f64,
     b: f64,
     count: usize,
+    bin: impl Fn(f64) -> usize,
     out: &mut [Option<Bin>],
 ) {
-    let width = (b - a) / count as f64;
     for (t, v) in points {
         if !v.is_finite() || t < a || t > b {
             continue;
         }
-        let k = if width > 0.0 {
-            (((t - a) / width) as usize).min(count - 1)
-        } else {
-            0
-        };
+        let k = bin(t);
         match &mut out[k] {
             Some(bin) => {
                 bin.min = bin.min.min(v);
@@ -100,15 +129,9 @@ fn fold(
                 bin.last = v;
             }
             slot => {
-                let start = a + width * k as f64;
-                let end = if k + 1 == count {
-                    b
-                } else {
-                    a + width * (k + 1) as f64
-                };
                 *slot = Some(Bin {
-                    start,
-                    end,
+                    start: edge(a, b, count, k),
+                    end: edge(a, b, count, k + 1),
                     first: v,
                     min: v,
                     max: v,
@@ -160,7 +183,17 @@ pub fn overview<S: Source>(
         .min_by_key(|l| l.bins);
     if let Some(level) = level {
         let (t, v) = r.overview_points(&level)?;
-        fold(t.into_iter().zip(v), a, b, count, &mut out);
+        // Group whole stored bins, so each point lands where the writer put it.
+        let per = level.bins / count;
+        let bins = level.bins;
+        fold(
+            t.into_iter().zip(v),
+            a,
+            b,
+            count,
+            |t| bin_of(t, lo, hi, bins) / per,
+            &mut out,
+        );
         return Ok(Some(Overview {
             source: OverviewSource::Index,
             bins: out.into_iter().flatten().collect(),
@@ -175,6 +208,7 @@ pub fn overview<S: Source>(
             a,
             b,
             count,
+            |t| bin_of(t, a, b, count),
             &mut out,
         );
         Ok(true)

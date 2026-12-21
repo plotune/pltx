@@ -125,12 +125,17 @@ pub(super) fn export<S: Source>(
         } else {
             "csv".into()
         });
+    if !matches!(format.as_str(), "csv" | "parquet") {
+        return fail(format!("unknown format {format:?}; use csv or parquet"));
+    }
     let (a, b) = window(r, w)?;
-    let rows = match format.as_str() {
-        "csv" => write_csv(r, &ids, a, b, output)?,
-        "parquet" => parquet(r, &ids, a, b, output)?,
-        f => return fail(format!("unknown format {f:?}; use csv or parquet")),
+    let guard = super::Output::claim(output)?;
+    let rows = if format == "csv" {
+        write_csv(r, &ids, a, b, output)?
+    } else {
+        parquet(r, &ids, a, b, output)?
     };
+    guard.keep();
     if ctx.json {
         super::emit(&json!({ "output": output, "format": format, "rows": rows }))?;
     } else {

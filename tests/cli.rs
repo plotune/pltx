@@ -296,3 +296,58 @@ fn finalize_reports_overview_levels() {
     let v = json(&["overview", &p, "-c", "sine", "--bins", "512", "--json"]);
     assert_eq!(v["source"], "index");
 }
+
+#[test]
+fn outputs_are_never_overwritten_or_left_half_written() {
+    let (file, _) = sample(2, 500, 100.0, true);
+    let p = temp("keep.pltx", &file);
+    // read -o and export -o refuse an existing file, including the input itself.
+    for args in [
+        vec!["read", &p, "-c", "sine", "-o", &p],
+        vec!["export", &p, "-c", "sine", "-o", &p],
+    ] {
+        let (code, _, err) = run(&args);
+        assert_eq!(code, 1);
+        assert!(err.contains("already exists"), "{err}");
+    }
+    assert_eq!(std::fs::read(&p).unwrap(), file);
+    // A failed import leaves no output behind.
+    let bad = temp("bad.csv", b"time,value\n1,2\n0,x\n");
+    let out = temp("bad-out.pltx", b"");
+    std::fs::remove_file(&out).unwrap();
+    let (code, _, _) = run(&["import", &bad, "-o", &out]);
+    assert_eq!(code, 1);
+    assert!(!std::path::Path::new(&out).exists());
+    // A byte-order mark before the header is accepted.
+    let bom = temp("bom.csv", "\u{feff}time,value\n0,1\n1,2\n".as_bytes());
+    let out = temp("bom-out.pltx", b"");
+    std::fs::remove_file(&out).unwrap();
+    assert_eq!(json(&["import", &bom, "-o", &out, "--json"])["samples"], 2);
+}
+
+#[test]
+fn usage_errors_and_odd_times_keep_the_json_promise() {
+    let (file, _) = sample(1, 100, 100.0, true);
+    let p = temp("usage.pltx", &file);
+    let (code, out, _) = run(&["info", "--json"]);
+    assert_eq!(code, 2);
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert!(v["error"]["needs"].is_null());
+    assert!(v["error"]["message"].as_str().unwrap().contains("FILE"));
+    // Non-ASCII where a date is expected is an error, not a crash.
+    let (code, _, err) = run(&["read", &p, "-c", "sine", "--from", "2026-0é-01T00:00:00Z"]);
+    assert_eq!(code, 1, "{err}");
+}
+
+#[test]
+fn finalize_after_stray_bytes_keeps_the_overview() {
+    let (file, _) = sample(1, 500, 100.0, true);
+    let p = temp("stray.pltx", &file);
+    json(&["finalize", &p, "--json"]);
+    let mut done = std::fs::read(&p).unwrap();
+    done.extend([0u8; 100]);
+    std::fs::write(&p, &done).unwrap();
+    json(&["finalize", &p, "--no-overview", "--json"]);
+    let v = json(&["overview", &p, "-c", "sine", "--bins", "512", "--json"]);
+    assert_eq!(v["source"], "index");
+}

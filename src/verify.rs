@@ -171,7 +171,7 @@ fn check<S: Source>(
                     || tp < r.data_start()
                     || !(5..=5 + n * 8).contains(&tk)
                     || !(5..=5 + n * w).contains(&vk)
-                    || tp + tk as u64 > vp
+                    || tp.checked_add(tk as u64).is_none_or(|e| e > vp)
                     || vp.saturating_add(vk as u64) > *off
                 {
                     p(format!(

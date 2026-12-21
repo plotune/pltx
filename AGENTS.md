@@ -6,8 +6,8 @@ Notes for AI agents that read PLTX files with this tool, and for agents that cha
 
 - Start with `pltx info FILE --json`: channels (name, unit, kind), the time span and whether the file is finalized.
 - Every command takes `--json`. Stdout then holds exactly one JSON object; warnings go to stderr. On failure the exit
-  code is non-zero and stdout holds `{"error": {"message": ...}}`. Exit code 2 means "repeat with the flag named in
-  `error.needs`".
+  code is non-zero and stdout holds `{"error": {"message": ...}}`. Exit code 2 with `error.needs` means "repeat with
+  the flag named there"; exit code 2 without it is a usage error (a wrong command or argument).
 - FILE can be a path, an `http(s)://` URL (the server must support byte ranges) or `s3://bucket/key` (credentials from
   the standard `AWS_*` environment variables; `AWS_ENDPOINT_URL` for R2, MinIO and other S3-compatible stores).
 - `--from` and `--to` are seconds from the start of the recording, or ISO 8601 dates when the recording clock is Unix

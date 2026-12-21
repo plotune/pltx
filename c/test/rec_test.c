@@ -73,6 +73,17 @@ static void errors(void) {
     pltx_channel one[1] = {{"a", NULL, PLTX_INT16}};
     pltx_channel dup[2] = {{"a", NULL, PLTX_INT16}, {"a", NULL, PLTX_INT16}};
     int16_t v[1] = {1};
+    pltx_channel latin1[1] = {{"temp", "\xb0" "C", PLTX_INT16}};
+    pltx_channel cut[1] = {{"t\xc3", NULL, PLTX_INT16}};
+    pltx_channel surrogate[1] = {{"x\xed\xa0\x80", NULL, PLTX_INT16}};
+    pltx_channel utf8[1] = {{"temp", "\xc2\xb0" "C", PLTX_INT16}};
+    CHECK(pltx_rec_open(&rec, null_write, NULL, latin1, 1, -1) == PLTX_E_ARG);
+    CHECK(pltx_rec_row(&rec, 1.0, v, NULL) == PLTX_E_STOPPED); /* a failed open stops the recorder */
+    CHECK(pltx_rec_open(&rec, null_write, NULL, cut, 1, -1) == PLTX_E_ARG);
+    CHECK(pltx_rec_open(&rec, null_write, NULL, surrogate, 1, -1) == PLTX_E_ARG);
+    CHECK(pltx_rec_open(&rec, null_write, NULL, utf8, 1, -1) == PLTX_OK);
+    CHECK(pltx_rec_open(&rec, null_write, NULL, one, 1, INFINITY) == PLTX_E_ARG);
+    CHECK(pltx_rec_open(&rec, null_write, NULL, one, 1, 1.7e15) == PLTX_E_ARG);
     CHECK(pltx_rec_open(&rec, null_write, NULL, one, 0, -1) == PLTX_E_ARG);
     CHECK(pltx_rec_open(&rec, null_write, NULL, dup, 2, -1) == PLTX_E_ARG);
     CHECK(pltx_rec_open(&rec, null_write, NULL, one, 1, -1) == PLTX_OK);
@@ -81,7 +92,10 @@ static void errors(void) {
     CHECK(pltx_rec_row(&rec, NAN, v, NULL) == PLTX_E_TIME);
     CHECK(pltx_rec_row(&rec, INFINITY, v, NULL) == PLTX_E_TIME);
     CHECK(pltx_rec_row(&rec, 1.0, NULL, NULL) == PLTX_E_ARG);
+    CHECK(rec.commits == 0);
     CHECK(pltx_rec_commit(&rec) == PLTX_OK);
+    CHECK(rec.commits == 1);
+    CHECK(pltx_rec_commit(&rec) == PLTX_OK && rec.commits == 1); /* nothing buffered, no commit */
     /* A failing write stops the recorder for good. */
     failing_after = 40;
     CHECK(pltx_rec_open(&rec, fail_write, NULL, one, 1, -1) == PLTX_OK);
