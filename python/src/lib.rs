@@ -1,4 +1,5 @@
 //! Python bindings. The `pltxfile` package wraps these and turns the bytes into numpy arrays.
+#![allow(clippy::type_complexity)]
 
 use pltx::{Kind, Reader, Source};
 use pyo3::exceptions::{PyKeyError, PyOSError, PyValueError};
