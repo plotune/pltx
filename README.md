@@ -30,7 +30,7 @@ whole file, from disk or from object storage.
 - **Plots instantly.** An optional overview stores the first, minimum, maximum and last value per time bin, so a viewer
   can draw a whole recording from one small read.
 - **Small on embedded devices.** The C writer needs no `malloc` and no compression library: about 8 KB of state and
-  3.4 KB of code.
+  4 KB of code.
 - **Checked end to end.** The catalog, every page, index and commit carries a CRC32, and `pltx verify` checks all of
   them, every pointer and the time order.
 - **Simple and open.** One [specification](FORMAT.md) that fits on a few pages, [conformance files](conformance) with
@@ -111,8 +111,8 @@ pltx_rec_row(&rec, t, values, NULL);   /* once per sample row */
 pltx_rec_commit(&rec);                  /* before power-off */
 ```
 
-The full example, memory options and build flags are in [`c/README.md`](c/README.md). The C writer is experimental
-until it has run on a real board.
+The full example, memory options and build flags are in [`c/README.md`](c/README.md). The writer has run on an
+ESP32-S3 board, with output byte-identical to the same recording made on a PC.
 
 ## What is in this repository
 
@@ -121,7 +121,7 @@ until it has run on a real board.
 | [`src/`](src) | Rust | Reader, writer, finalize, verify; local files, HTTP ranges and S3 | `pltx` (crates.io) |
 | `pltx` command | Rust | `info`, `read`, `overview`, `stats`, `export`, `verify`, `finalize`, `import`, `cut`, `merge` | `pltx` with `--features cli`, or `pltxfile` |
 | [`python/`](python) | Python | numpy arrays in and out, built on the Rust library | `pltxfile` (PyPI) |
-| [`c/`](c) | C99 | Writer for microcontrollers (experimental) | copy two files |
+| [`c/`](c) | C99 | Writer for microcontrollers | copy two files |
 | [`FORMAT.md`](FORMAT.md) | | The specification, revision 3 | |
 | [`conformance/`](conformance) | | Synthetic files and expected results for other implementations | |
 

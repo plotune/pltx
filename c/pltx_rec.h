@@ -1,5 +1,6 @@
 /*
- * pltx_rec: a small PLTX revision 3 writer for embedded data loggers. EXPERIMENTAL: not yet run on real hardware.
+ * pltx_rec: a small PLTX revision 3 writer for embedded data loggers. Tested on an ESP32-S3 board and on an emulated
+ * Cortex-M4.
  *
  * C99, no malloc, no compression library, append-only. All state lives in one `pltx_rec` value whose size is fixed at
  * compile time by the macros below. Every channel is sampled at the same moments: one call to pltx_rec_row() gives one

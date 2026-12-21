@@ -1,11 +1,13 @@
-# pltx_rec: a C99 writer for data loggers (experimental)
+# pltx_rec: a C99 writer for data loggers
 
 `pltx_rec.c` and `pltx_rec.h` write PLTX files on a microcontroller: no `malloc`, no compression library,
 append-only, with int16 and float32 channels sampled together. Copy the two files into your firmware and give the
 writer a function that stores bytes (an SD card, flash, a serial port).
 
-It has been tested on the host, on 32-bit ARM, on a big-endian CPU and on an emulated Cortex-M4, but not yet on a real
-board, so treat it as experimental.
+It has been tested on the host, on 32-bit ARM, on a big-endian CPU, on an emulated Cortex-M4 and on a real ESP32-S3
+board, where the file it sent over USB serial was byte-identical to the one made on a PC (see
+[BENCHMARKS.md](../BENCHMARKS.md)). Power loss has been tested by cutting files at every byte on the host, not yet by
+cutting power to a board writing to an SD card.
 
 ## Example
 

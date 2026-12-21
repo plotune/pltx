@@ -56,6 +56,24 @@ The finalized typical file (40.2 MB), timed with `time`:
 
 ## C writer on a microcontroller
 
+### ESP32-S3 board
+
+One ESP32-S3 board (N8R8, 240 MHz), firmware built with ESP-IDF 5.5.6, recording the synthetic rows of
+[`c/sim/gen.h`](c/sim/gen.h): 8 int16 channels, 1 kHz, 60 s, 60,000 rows. The board sent the file over USB serial
+three times; each copy was byte-identical to the file the PC makes from the same rows (668,693 bytes), and
+`pltx verify` passed (15 segments, 1,880 pages, 480,000 samples).
+
+| | Result |
+| --- | --- |
+| Writer in flash | 5.0 KB (3.8 KB code, 1.2 KB constants) |
+| Writer state (`sizeof(pltx_rec)`) | 8,248 bytes |
+| Deepest stack, `printf` included | about 1.4 KB |
+| Time per row, 8 channels (serial output not included) | 65 µs, about 15,000 rows per second |
+
+One board and one run. Not tested on hardware: writing to an SD card, and cutting power while recording.
+
+### Emulated Cortex-M4
+
 Measured on an emulated Cortex-M4 (QEMU `mps2-an386`) with `arm-none-eabi-gcc -Os`, 8 int16 channels:
 
 | | Default build | `PLTX_SMALL` |
@@ -64,10 +82,9 @@ Measured on an emulated Cortex-M4 (QEMU `mps2-an386`) with `arm-none-eabi-gcc -O
 | Deepest stack, write function included | 480 bytes | 432 bytes |
 | CRC table (constant data, in flash) | 1,024 bytes | 64 bytes |
 | Writer code size, Cortex-M4 | 3.3 KB | |
-| Writer code size, ESP32-S3 (Espressif GCC) | 3.4 KB | |
 
 The emulated run records 60 s and sends the file out of a serial port; the bytes match the same recording made on the
-host. Not yet measured on a real board.
+host.
 
 ```sh
 make -C c sim
