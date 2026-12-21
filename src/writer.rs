@@ -399,6 +399,9 @@ impl<W: Write> Writer<W> {
 /// The header, catalog and hint of a new file, and one empty buffer per channel.
 fn start(channels: &[Value], opts: &WriterOptions) -> io::Result<(Vec<u8>, Vec<Buffer>)> {
     let parsed = parse_catalog(channels)?;
+    if let Some(e) = parsed.iter().find_map(crate::reader::enum_problem) {
+        return Err(bad(e));
+    }
     ensure(
         !channels.is_empty(),
         "a recording needs at least one channel",
@@ -438,7 +441,7 @@ fn start(channels: &[Value], opts: &WriterOptions) -> io::Result<(Vec<u8>, Vec<B
 }
 
 /// FORMAT.md's CAN data-frame profile: 29-bit IDs, known flag bits, canonical lengths.
-fn check_frame(r: &[u8]) -> io::Result<()> {
+pub(crate) fn check_frame(r: &[u8]) -> io::Result<()> {
     let id = u32_at(r, 0);
     let flags = r[6];
     let len = r[7] as usize;

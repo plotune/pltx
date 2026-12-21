@@ -74,7 +74,8 @@ pub(crate) fn unzip(b: &[u8], limit: usize) -> io::Result<Vec<u8>> {
         "Zstandard frame is larger than allowed",
     )?;
     let mut out = Vec::with_capacity(size as usize);
-    ruzstd::decoding::StreamingDecoder::new_with_max_window_size(b, MAX_META as u64)
+    let mut rest = b;
+    ruzstd::decoding::StreamingDecoder::new_with_max_window_size(&mut rest, MAX_META as u64)
         .map_err(|_| bad("invalid Zstandard frame"))?
         .take(size + 1)
         .read_to_end(&mut out)
@@ -83,6 +84,7 @@ pub(crate) fn unzip(b: &[u8], limit: usize) -> io::Result<Vec<u8>> {
         out.len() as u64 == size,
         "Zstandard frame size does not match its header",
     )?;
+    ensure(rest.is_empty(), "bytes after the Zstandard frame")?;
     Ok(out)
 }
 
@@ -149,6 +151,17 @@ fn decode_can(b: &[u8], n: usize) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
+/// CAN records stored as plain bytes must still have a payload length that fits the record.
+fn can_lengths(records: &[u8], w: usize) -> io::Result<()> {
+    if w != CAN_WIDTH {
+        return Ok(());
+    }
+    ensure(
+        records.chunks_exact(CAN_WIDTH).all(|r| r[7] <= 64),
+        "CAN record has a payload length over 64",
+    )
+}
+
 /// Decode one page of `n` samples of `w` bytes (8 for times and numbers, 72 for CAN).
 pub(crate) fn decode(b: &[u8], n: usize, w: usize) -> io::Result<Vec<u8>> {
     ensure(
@@ -158,10 +171,12 @@ pub(crate) fn decode(b: &[u8], n: usize, w: usize) -> io::Result<Vec<u8>> {
     match b[0] {
         b'C' => {
             ensure(b.len() == 1 + w, "C page has the wrong length")?;
+            can_lengths(&b[1..], w)?;
             Ok(b[1..].repeat(n))
         }
         b'R' => {
             ensure(b.len() == 1 + n * w, "R page has the wrong length")?;
+            can_lengths(&b[1..], w)?;
             Ok(b[1..].to_vec())
         }
         b'I' if w == 8 => {
@@ -200,6 +215,7 @@ pub(crate) fn decode(b: &[u8], n: usize, w: usize) -> io::Result<Vec<u8>> {
                     out[i * w + j] = raw[j * n + i]
                 }
             }
+            can_lengths(&out, w)?;
             if b[0] == b'D' {
                 let mut bits = 0u64;
                 for x in out.chunks_exact_mut(8) {
@@ -230,6 +246,14 @@ mod tests {
             let data: Vec<u8> = (0..n).map(|i| (i * 7) as u8).collect();
             assert_eq!(unzip(&stored_frame(&data), n).unwrap(), data, "{n}");
         }
+        let mut extra = stored_frame(b"abc");
+        extra.push(0);
+        assert!(unzip(&extra, 3).is_err());
+        let z = crate::encode::zstd_frame(&[7u8; 5000]);
+        assert_eq!(unzip(&z, 5000).unwrap(), vec![7u8; 5000]);
+        let mut z2 = z.clone();
+        z2.extend([1, 2]);
+        assert!(unzip(&z2, 5000).is_err());
     }
 
     #[test]

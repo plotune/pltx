@@ -56,6 +56,8 @@ pub fn verify<S: Source>(src: S) -> Report {
         rep.notes
             .push("the file has no root index (not finalized)".into());
     }
+    rep.problems
+        .extend(r.channels().iter().filter_map(crate::reader::enum_problem));
     let mut p = |m: String| rep.problems.push(m);
     check(
         &r,
@@ -124,7 +126,7 @@ fn check<S: Source>(
                 }
                 continue;
             }
-            if off < r.data_start() || off.saturating_add(len as u64) > seg.dir || len > MAX_READ {
+            if off < r.lower(j) || off.saturating_add(len as u64) > seg.dir || len > MAX_READ {
                 p(format!(
                     "segment {j} group {g}: index pointer out of bounds"
                 ));
@@ -151,7 +153,14 @@ fn check<S: Source>(
                 continue;
             }
             for e in idx.chunks_exact(44) {
-                let id = g * 64 + u16_at(e, 0) as usize;
+                let local = u16_at(e, 0) as usize;
+                if local >= 64 {
+                    p(format!(
+                        "segment {j} group {g}: local channel {local} is not below 64"
+                    ));
+                    continue;
+                }
+                let id = g * 64 + local;
                 let n = u16_at(e, 2) as usize;
                 let (tp, tk, vp, vk) = (
                     u64_at(e, 20),
@@ -168,7 +177,7 @@ fn check<S: Source>(
                     }
                 };
                 if !(1..=MAX_PAGE).contains(&n)
-                    || tp < r.data_start()
+                    || tp < r.lower(j)
                     || !(5..=5 + n * 8).contains(&tk)
                     || !(5..=5 + n * w).contains(&vk)
                     || tp.checked_add(tk as u64).is_none_or(|e| e > vp)

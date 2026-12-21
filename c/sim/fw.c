@@ -1,5 +1,7 @@
 /* Bare-metal firmware for an emulated Cortex-M4 (QEMU mps2-an386): records 8 int16 channels at 1 kHz for 60 s and
  * streams the PLTX bytes out of UART0, like a logger sending its file over a serial line. UART1 gets a short report.
+ * Emulation only, not a board template: it relies on QEMU loading .data straight into RAM and does not copy .data or
+ * clear .bss at reset.
  * SPDX-License-Identifier: Apache-2.0 */
 #include <stdint.h>
 #include "../pltx_rec.h"

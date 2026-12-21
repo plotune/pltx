@@ -56,6 +56,7 @@ fn done(
         &FinalizeOptions {
             dry_run: false,
             overview: if overview { vec![1024] } else { vec![] },
+            force: false,
         },
     )?;
     let r = Reader::open(crate::LocalFile::open(out)?)?;
@@ -284,6 +285,8 @@ pub fn import(ctx: &Ctx, input: &Path, name: Option<&str>, out: &Path, overview:
             r[6] = flags as u8;
             r[7] = data.len() as u8;
             r[8..8 + data.len()].copy_from_slice(&data);
+            crate::writer::check_frame(&r)
+                .map_err(|e| Fail(format!("line {n}: {e}"), Value::Null, 1))?;
             s.t.push(time_of(&f[0], n)?);
             s.v.extend(r);
         }
@@ -419,13 +422,25 @@ pub fn merge(ctx: &Ctx, inputs: &[String], out: &Path, overview: bool) -> Res<i3
                             c.name, inputs[i]
                         ));
                     }
-                    if let (Some(u), Some(v)) = (&prev.unit, &c.unit) {
-                        if u != v {
+                    match (&prev.unit, &c.unit) {
+                        (Some(u), Some(v)) if u != v => {
                             return fail(format!(
                                 "channel {:?} has unit {u:?} in one file and {v:?} in {}",
                                 c.name, inputs[i]
                             ));
                         }
+                        // Keep a unit that only a later file names.
+                        (None, Some(v)) => catalog[k]["unit"] = Value::String(v.clone()),
+                        _ => {}
+                    }
+                    if !c.labels.is_empty() && !prev.labels.is_empty() && c.labels != prev.labels {
+                        return fail(format!(
+                            "channel {:?} has different enum labels in {}",
+                            c.name, inputs[i]
+                        ));
+                    }
+                    if prev.labels.is_empty() && !c.labels.is_empty() {
+                        catalog[k]["enum"] = c.json["enum"].clone();
                     }
                     k
                 }

@@ -15,8 +15,9 @@ with pltxfile.Writer("copy.pltx", f.channels[:1]) as w:   # same name and unit
     w.write(f.names[0], t, v)
 ```
 
-`Writer` never replaces an existing file unless you pass `overwrite=True`. `close()` (or the end of the `with` block)
-adds the root index and a 1,024-bin overview.
+`Writer` never replaces an existing file unless you pass `overwrite=True`. Always close it, or use a `with` block:
+`close()` writes the samples still buffered, the root index and a 1,024-bin overview. `File` also works in a `with`
+block. Arrays returned by `read` are ordinary writable numpy arrays.
 
 ## Record CAN with python-can
 
@@ -47,7 +48,8 @@ with pltxfile.Writer("can.pltx", [{"name": "can0", "kind": "can"}]) as w:
 ```
 
 Flags, from the lowest bit: transmit, FD, extended identifier (needed only for IDs up to 0x7FF), BRS and ESI. PLTX
-stores data frames only; remote and error frames are left out.
+stores data frames only; remote and error frames are left out. CAN FD payloads must have a valid FD length (0 to 8,
+12, 16, 20, 24, 32, 48 or 64 bytes); a batch with any other length is refused, so pad such frames first.
 
 PLTX files stay readable without Plotune. The format, the command and more examples are described at
 https://github.com/plotune/pltx. Started and maintained by Plotune.

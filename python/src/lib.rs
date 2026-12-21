@@ -2,15 +2,15 @@
 #![allow(clippy::type_complexity)]
 
 use pltx::{Kind, Reader, Source};
-use pyo3::exceptions::{PyFileExistsError, PyKeyError, PyOSError, PyValueError};
+use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList};
+use pyo3::types::{PyByteArray, PyDict, PyList};
 
 fn err(e: std::io::Error) -> PyErr {
     match e.kind() {
         std::io::ErrorKind::InvalidData => PyValueError::new_err(e.to_string()),
-        std::io::ErrorKind::AlreadyExists => PyFileExistsError::new_err(e.to_string()),
-        _ => PyOSError::new_err(e.to_string()),
+        // FileNotFoundError, PermissionError, FileExistsError and so on, by kind.
+        _ => PyErr::from(e),
     }
 }
 
@@ -112,7 +112,11 @@ impl File {
         name: &str,
         start: Option<f64>,
         end: Option<f64>,
-    ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>, &'static str)> {
+    ) -> PyResult<(
+        Bound<'py, PyByteArray>,
+        Bound<'py, PyByteArray>,
+        &'static str,
+    )> {
         let id = self.id(name)?;
         let (a, b) = self.window(start, end);
         let kind = if self.r.channels()[id].kind == Kind::Can {
@@ -133,7 +137,8 @@ impl File {
                 Ok::<_, std::io::Error>((t, v))
             })
             .map_err(err)?;
-        Ok((PyBytes::new(py, &t), PyBytes::new(py, &v), kind))
+        // Byte arrays, so the numpy arrays made from them are writable.
+        Ok((PyByteArray::new(py, &t), PyByteArray::new(py, &v), kind))
     }
 
     #[pyo3(signature = (name, start=None, end=None))]
@@ -232,19 +237,25 @@ fn verify<'py>(py: Python<'py>, location: &str) -> PyResult<Bound<'py, PyDict>> 
     d.set_item("segments", rep.segments)?;
     d.set_item("pages", rep.pages)?;
     d.set_item("samples", rep.samples)?;
+    d.set_item("overview_levels", rep.overview_levels)?;
     Ok(d)
 }
 
 /// Finalize a local file. Returns a dict describing what changed.
 #[pyfunction]
-#[pyo3(signature = (path, dry_run=false, overview=vec![1024]))]
+#[pyo3(signature = (path, dry_run=false, overview=vec![1024], force=false))]
 fn finalize<'py>(
     py: Python<'py>,
     path: std::path::PathBuf,
     dry_run: bool,
     overview: Vec<usize>,
+    force: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let opts = pltx::FinalizeOptions { dry_run, overview };
+    let opts = pltx::FinalizeOptions {
+        dry_run,
+        overview,
+        force,
+    };
     let f = py
         .detach(move || pltx::finalize_with(&path, &opts))
         .map_err(err)?;
@@ -328,21 +339,29 @@ impl Writer {
     }
 
     /// Times and values as little-endian float64 bytes.
-    fn write(&mut self, name: &str, times: &[u8], values: &[u8]) -> PyResult<()> {
+    fn write(&mut self, py: Python<'_>, name: &str, times: &[u8], values: &[u8]) -> PyResult<()> {
+        let (t, v) = (floats(times), floats(values));
         let (id, w) = self.get(name)?;
-        w.push_many(id, &floats(times), &floats(values))
-            .map_err(err)
+        py.detach(|| w.push_many(id, &t, &v)).map_err(err)
     }
 
     /// Times as float64 bytes, frames as 72-byte records.
-    fn write_can(&mut self, name: &str, times: &[u8], records: &[u8]) -> PyResult<()> {
+    fn write_can(
+        &mut self,
+        py: Python<'_>,
+        name: &str,
+        times: &[u8],
+        records: &[u8],
+    ) -> PyResult<()> {
+        let t = floats(times);
         let (id, w) = self.get(name)?;
-        w.push_can_records(id, &floats(times), records).map_err(err)
+        py.detach(|| w.push_can_records(id, &t, records))
+            .map_err(err)
     }
 
-    fn commit(&mut self) -> PyResult<()> {
+    fn commit(&mut self, py: Python<'_>) -> PyResult<()> {
         match self.w.as_mut() {
-            Some(w) => w.commit().map_err(err),
+            Some(w) => py.detach(|| w.commit()).map_err(err),
             None => Err(PyValueError::new_err("the writer is closed")),
         }
     }
@@ -356,8 +375,8 @@ impl Writer {
         py.detach(move || {
             w.finish()?;
             let opts = pltx::FinalizeOptions {
-                dry_run: false,
                 overview,
+                ..Default::default()
             };
             let f = pltx::finalize_with(&path, &opts)?;
             // The writer committed everything, so finalize must not find a tail to drop.

@@ -14,6 +14,7 @@ inclusive. Returned times are the times stored in the file.
 from __future__ import annotations
 
 import json
+import warnings
 
 import numpy as np
 
@@ -30,11 +31,28 @@ CAN_DTYPE = np.dtype(
 )
 
 
+class _Closed:
+    def __getattr__(self, name):
+        raise ValueError("the file is closed")
+
+
 class File:
-    """An open PLTX file: a local path, an http(s):// URL with range support, or s3://bucket/key."""
+    """An open PLTX file: a local path, an http(s):// URL with range support, or s3://bucket/key.
+
+    Use it in a with block, or call close(), to release the file handle right away.
+    """
 
     def __init__(self, location: str):
         self._f = _pltxfile.File(str(location))
+
+    def close(self) -> None:
+        self._f = _Closed()
+
+    def __enter__(self) -> "File":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
 
     @property
     def channels(self) -> list[dict]:
@@ -115,12 +133,13 @@ def verify(location: str) -> dict:
     return _pltxfile.verify(str(location))
 
 
-def finalize(path, dry_run: bool = False, overview=(1024,)) -> dict:
+def finalize(path, dry_run: bool = False, overview=(1024,), force: bool = False) -> dict:
     """Drop an incomplete tail, add the root index and overview levels to a local file.
 
     overview lists bin counts (1024, 4096 or 16384); pass () for none. Never use on a file still being written.
+    A tail that holds intact commits means the file is damaged; it is kept (an error is raised) unless force is true.
     """
-    return _pltxfile.finalize(str(path), dry_run, list(overview))
+    return _pltxfile.finalize(str(path), dry_run, list(overview), force)
 
 
 class Writer:
@@ -144,6 +163,8 @@ class Writer:
         segment_samples: int = 1 << 20,
         overwrite: bool = False,
     ):
+        if isinstance(channels, (str, bytes, dict)):
+            raise TypeError("channels must be a list of names or dicts")
         # Entries from File.channels carry None and [] for absent fields; leave those out of the catalog.
         cat = [
             {k: v for k, v in c.items() if v is not None and v != []} if isinstance(c, dict) else {"name": str(c)}
@@ -173,7 +194,11 @@ class Writer:
         self._w.commit()
 
     def close(self, overview=(1024,)) -> int:
-        """Finish the file. Returns its size in bytes."""
+        """Finish the file: commit what is buffered, add the root index and the overview. Returns its size in bytes.
+
+        Always close a writer (or use a with block): samples still buffered are only written here.
+        """
+        self._closed = True
         return self._w.close(list(overview))
 
     def __enter__(self) -> "Writer":
@@ -181,3 +206,12 @@ class Writer:
 
     def __exit__(self, *exc) -> None:
         self.close()
+
+    def __del__(self):
+        # A writer dropped without close() would lose everything still buffered: finish it, and say so.
+        if hasattr(self, "_w") and not getattr(self, "_closed", False):
+            warnings.warn("pltxfile.Writer was not closed; closing it now", ResourceWarning, stacklevel=2)
+            try:
+                self.close()
+            except Exception:
+                pass

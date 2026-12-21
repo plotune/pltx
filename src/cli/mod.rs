@@ -121,6 +121,9 @@ enum Cmd {
         /// Add no overview.
         #[arg(long, conflicts_with = "bins")]
         no_overview: bool,
+        /// Drop the tail even when it holds intact commits the reader cannot use (a damaged file).
+        #[arg(long)]
+        force: bool,
     },
     /// Make a PLTX file from CSV: `time,value`, `channel,time,value`, `time,id,bus,flags,len,data` (CAN) or a wide
     /// table with a time column and one column per channel. Times are seconds or ISO 8601 dates.
@@ -298,9 +301,10 @@ fn dispatch(cmd: &Cmd, ctx: &Ctx, traffic: &std::cell::Cell<Option<crate::Traffi
             dry_run,
             bins,
             no_overview,
+            force,
         } => {
             let bins = if *no_overview { vec![] } else { bins.clone() };
-            return finalize(ctx, file, *dry_run, bins);
+            return finalize(ctx, file, *dry_run, bins, *force);
         }
         Cmd::Import {
             input,
@@ -467,7 +471,11 @@ fn window<S: Source>(r: &Reader<S>, w: &Window) -> Res<(f64, f64)> {
         None => hi,
     };
     if a > b {
-        return fail("--from is after --to");
+        return fail(match (&w.from, &w.to) {
+            (Some(_), None) => "--from is after the end of the recording",
+            (None, Some(_)) => "--to is before the start of the recording",
+            _ => "--from is after --to",
+        });
     }
     Ok((a.max(r.floor()), b))
 }
@@ -845,7 +853,13 @@ fn verify(ctx: &Ctx, rep: &crate::Report) -> Res<i32> {
     Ok(code)
 }
 
-fn finalize(ctx: &Ctx, file: &std::path::Path, dry: bool, bins: Vec<usize>) -> Res<i32> {
+fn finalize(
+    ctx: &Ctx,
+    file: &std::path::Path,
+    dry: bool,
+    bins: Vec<usize>,
+    force: bool,
+) -> Res<i32> {
     if file.to_string_lossy().contains("://") {
         return fail("finalize works on local files only; download the file first");
     }
@@ -854,6 +868,7 @@ fn finalize(ctx: &Ctx, file: &std::path::Path, dry: bool, bins: Vec<usize>) -> R
         &crate::FinalizeOptions {
             dry_run: dry,
             overview: bins,
+            force,
         },
     )?;
     if ctx.json {

@@ -32,6 +32,8 @@ pub struct FinalizeOptions {
     /// Bin counts of the overview levels to add to files that have none: 1,024, 4,096 or 16,384 each. Empty for
     /// no overview.
     pub overview: Vec<usize>,
+    /// Drop the tail even when it holds intact commit blocks that the reader could not use (a damaged file).
+    pub force: bool,
 }
 
 impl Default for FinalizeOptions {
@@ -39,6 +41,7 @@ impl Default for FinalizeOptions {
         Self {
             dry_run: false,
             overview: vec![1024],
+            force: false,
         }
     }
 }
@@ -82,6 +85,19 @@ pub fn finalize_with(path: impl AsRef<Path>, opts: &FinalizeOptions) -> io::Resu
     }
     // A finished file keeps everything; an unfinished one is cut after its last commit.
     let end = if done { file_size } else { r.committed_len() };
+    // A recording cut short ends with an incomplete segment. Intact commit or footer blocks in the tail mean the
+    // file is damaged further back: cutting would throw away data that `pltx verify` can still point at.
+    if !opts.force && end < file_size {
+        let n = intact_blocks(&r, end, file_size)?;
+        ensure(
+            n == 0,
+            &format!(
+                "the {} bytes after the last usable commit hold {n} intact commit blocks, so this file is damaged, \
+                 not just cut short; run `pltx verify`, keep a copy, and finalize with --force to drop them",
+                file_size - end
+            ),
+        )?;
+    }
     let mut tail = vec![];
     let mut levels = 0;
     let mut ovr = None;
@@ -182,6 +198,27 @@ pub fn finalize_with(path: impl AsRef<Path>, opts: &FinalizeOptions) -> io::Resu
     f.write_all(&tail)?;
     f.sync_all()?;
     Ok(out)
+}
+
+/// Count CRC-valid CMT3 and END3 blocks in [a, b).
+fn intact_blocks<S: Source>(r: &Reader<S>, a: u64, b: u64) -> io::Result<u64> {
+    let mut n = 0;
+    let mut at = a;
+    while at + 40 <= b {
+        let hi = (at + (1 << 20)).min(b);
+        let buf = r.raw(at, (hi - at) as usize)?;
+        for i in 0..buf.len().saturating_sub(39) {
+            let x = &buf[i..i + 40];
+            if matches!(&x[4..8], b"CMT3" | b"END3") && crc32fast::hash(&x[4..]) == u32_at(x, 0) {
+                n += 1;
+            }
+        }
+        if hi == b {
+            break;
+        }
+        at = hi - 39;
+    }
+    Ok(n)
 }
 
 /// Overview levels for every numeric channel with finite samples: the level blocks (to be written at `base`) and

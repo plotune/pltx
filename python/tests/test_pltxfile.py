@@ -119,3 +119,29 @@ def test_writer_does_not_replace_a_file_unless_asked(tmp_path):
     with pltxfile.Writer(path, ["a"], overwrite=True) as w:
         w.write("a", [0.0, 1.0], [1.0, 2.0])
     assert pltxfile.verify(path)["ok"]
+
+
+def test_second_review_python_behaviour(tmp_path):
+    import gc
+    import warnings
+
+    with pytest.raises(FileNotFoundError):
+        pltxfile.open(tmp_path / "missing.pltx")
+    with pytest.raises(TypeError):
+        pltxfile.Writer(tmp_path / "s.pltx", "speed")
+    # A writer dropped without close() still writes its samples, with a warning.
+    path = tmp_path / "dropped.pltx"
+    w = pltxfile.Writer(path, ["x"])
+    w.write("x", np.arange(1000.0), np.arange(1000.0))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        del w
+        gc.collect()
+    assert any(issubclass(c.category, ResourceWarning) for c in caught)
+    with pltxfile.open(path) as f:
+        t, v = f.read("x")
+        assert len(t) == 1000
+        v *= 2  # arrays are writable
+    with pytest.raises(ValueError):
+        f.read("x")
+    assert "overview_levels" in pltxfile.verify(path)

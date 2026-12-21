@@ -304,7 +304,7 @@ fn outputs_are_never_overwritten_or_left_half_written() {
     // read -o and export -o refuse an existing file, including the input itself.
     for args in [
         vec!["read", &p, "-c", "sine", "-o", &p],
-        vec!["export", &p, "-c", "sine", "-o", &p],
+        vec!["export", &p, "-c", "sine", "--format", "csv", "-o", &p],
     ] {
         let (code, _, err) = run(&args);
         assert_eq!(code, 1);
@@ -350,4 +350,32 @@ fn finalize_after_stray_bytes_keeps_the_overview() {
     json(&["finalize", &p, "--no-overview", "--json"]);
     let v = json(&["overview", &p, "-c", "sine", "--bins", "512", "--json"]);
     assert_eq!(v["source"], "index");
+}
+
+#[test]
+fn second_review_cli_behaviour() {
+    let (file, _) = sample(1, 100, 100.0, true);
+    let p = temp("rev2.pltx", &file);
+    let out = temp("rev2.xlsx", b"");
+    std::fs::remove_file(&out).unwrap();
+    let (code, _, err) = run(&["export", &p, "--all", "-o", &out]);
+    assert_eq!(code, 1);
+    assert!(err.contains("format"), "{err}");
+    assert!(!std::path::Path::new(&out).exists());
+    let (code, _, err) = run(&["read", &p, "-c", "sine", "--from", "1e6"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("after the end"), "{err}");
+    let (code, _, err) = run(&["info", "no-such-file.pltx"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("no-such-file.pltx"), "{err}");
+    // A CAN row outside the data-frame profile names its line.
+    let bad = temp(
+        "badcan.csv",
+        b"time,id,bus,flags,len,data\n0,1,0,0,1,ff\n1,536870912,0,0,0,\n",
+    );
+    let o = temp("badcan.pltx", b"");
+    std::fs::remove_file(&o).unwrap();
+    let (code, _, err) = run(&["import", &bad, "-o", &o]);
+    assert_eq!(code, 1);
+    assert!(err.contains("line 3"), "{err}");
 }

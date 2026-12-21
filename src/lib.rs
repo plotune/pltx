@@ -45,6 +45,8 @@ pub use format::CAN_WIDTH;
 pub use reader::{
     parse_catalog, CanFrame, Channel, Kind, Level, Options, Page, Reader, Segment, LARGE_UNFINISHED,
 };
+/// Catalog entries are `serde_json` values; re-exported so callers need no extra dependency.
+pub use serde_json;
 pub use source::{Bytes, LocalFile, Source, Traffic};
 pub use verify::{verify, Report};
 pub use writer::{can_channel, numeric_channel, Writer, WriterOptions, HINT};

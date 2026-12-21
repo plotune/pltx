@@ -45,13 +45,15 @@ int main(void) {
 ## Power loss and finishing
 
 Data reaches the file in commits: every 4,096 rows with the default macros, and at `pltx_rec_commit`. The `commits`
-field of `pltx_rec` grows with each one; sync your storage when it does. After a power loss everything up to the last
-commit stays readable.
+field of `pltx_rec` grows with each one; sync (flush) your storage when it does, not inside the write callback, which
+gets small pieces. After a power loss everything up to the last synced commit stays readable. Without syncs, a
+write-back cache may store a commit before the pages it points to; readers then fall back to an older commit.
 
 Run `pltx finalize` on the file before uploading it. It removes an incomplete tail and adds the root index and an
 overview. An unfinished file has no root index, so a remote reader walks the commit chain with one request per segment.
 
-`pltx_rec_row` may write a whole segment, so call it from your main loop, not from an interrupt handler.
+When a page fills, `pltx_rec_row` writes it (a time page and one value page per channel), and every `PLTX_ROUNDS`
+pages also the segment index and commit. Call it from your main loop, not from an interrupt handler.
 
 ## Memory and build options
 
@@ -63,16 +65,18 @@ one shipped with the Arduino IDE, do not, and the build stops with an error.
 | `PLTX_MAX_CHANNELS` | 8 | Channels per recording |
 | `PLTX_PAGE` | 256 | Rows per page |
 | `PLTX_ROUNDS` | 16 | Pages per segment (rows per commit = `PLTX_PAGE` × `PLTX_ROUNDS`) |
+| `PLTX_SLOT` | 2 | Bytes buffered per value: 2 allows int16 channels only, 4 also allows `PLTX_FLOAT32` |
 | `PLTX_SMALL` | off | 64-byte CRC table instead of 1 KiB of flash, slower checksums |
 | `PLTX_NO_HINT` | off | Leave out the plain-text note after the catalog |
 
-The writer state takes 8,248 bytes with the defaults. With 2 channels, `PLTX_PAGE=32` and `PLTX_ROUNDS=4` it takes 664
-bytes. Measurements are in [BENCHMARKS.md](../BENCHMARKS.md).
+The writer state takes 8,248 bytes with the defaults. With `PLTX_MAX_CHANNELS=2`, `PLTX_PAGE=32` and `PLTX_ROUNDS=4`
+it takes 664 bytes. float32 values are widened to binary64 bit by bit, so `-ffast-math` and flush-to-zero FPU modes do
+not change them. Measurements are in [BENCHMARKS.md](../BENCHMARKS.md).
 
 ## Checks
 
 ```sh
-make -C c test    # unit tests, a mixed-type build, a small-memory build and the example
+make -C c test    # unit tests, a mixed-type build, a small-memory build, a one-row-page build and the example
 make -C c sim     # emulated Cortex-M4 (needs arm-none-eabi-gcc and qemu-system-arm)
 make -C c bench   # file sizes for one hour of 8 channels at 1 kHz
 ```

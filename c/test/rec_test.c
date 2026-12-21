@@ -84,7 +84,11 @@ static void errors(void) {
     CHECK(pltx_rec_open(&rec, null_write, NULL, utf8, 1, -1) == PLTX_OK);
     CHECK(pltx_rec_open(&rec, null_write, NULL, one, 1, INFINITY) == PLTX_E_ARG);
     CHECK(pltx_rec_open(&rec, null_write, NULL, one, 1, 1.7e15) == PLTX_E_ARG);
+    CHECK(pltx_rec_open(&rec, null_write, NULL, one, 1, NAN) == PLTX_E_ARG);
+    CHECK(pltx_rec_open(&rec, null_write, NULL, one, 1, -INFINITY) == PLTX_E_ARG);
     CHECK(pltx_rec_open(&rec, null_write, NULL, one, 0, -1) == PLTX_E_ARG);
+    CHECK(pltx_rec_row(&rec, 1.0, v, NULL) == PLTX_E_STOPPED); /* also when open failed before any write */
+    CHECK(pltx_rec_commit(&rec) == PLTX_E_STOPPED);
     CHECK(pltx_rec_open(&rec, null_write, NULL, dup, 2, -1) == PLTX_E_ARG);
     CHECK(pltx_rec_open(&rec, null_write, NULL, one, 1, -1) == PLTX_OK);
     CHECK(pltx_rec_row(&rec, 1.0, v, NULL) == PLTX_OK);
@@ -92,7 +96,7 @@ static void errors(void) {
     CHECK(pltx_rec_row(&rec, NAN, v, NULL) == PLTX_E_TIME);
     CHECK(pltx_rec_row(&rec, INFINITY, v, NULL) == PLTX_E_TIME);
     CHECK(pltx_rec_row(&rec, 1.0, NULL, NULL) == PLTX_E_ARG);
-    CHECK(rec.commits == 0);
+    CHECK(rec.commits == (PLTX_PAGE == 1 && PLTX_ROUNDS == 1)); /* one-row segments commit at once */
     CHECK(pltx_rec_commit(&rec) == PLTX_OK);
     CHECK(rec.commits == 1);
     CHECK(pltx_rec_commit(&rec) == PLTX_OK && rec.commits == 1); /* nothing buffered, no commit */
@@ -106,6 +110,21 @@ static void errors(void) {
         CHECK(pltx_rec_row(&rec, 1e9, v, NULL) == PLTX_E_STOPPED);
         CHECK(pltx_rec_commit(&rec) == PLTX_E_STOPPED);
     }
+#if PLTX_PAGE == 1 && PLTX_ROUNDS == 1
+    /* One commit per row: the format's commit limit is reached, and nothing is written after it. */
+    CHECK(pltx_rec_open(&rec, null_write, NULL, one, 1, -1) == PLTX_OK);
+    {
+        long i;
+        int st = PLTX_OK;
+        uint64_t at = 0;
+        for (i = 0; i < 3000000L && st == PLTX_OK; i++) {
+            at = rec.at;
+            st = pltx_rec_row(&rec, (double)i, v, NULL);
+        }
+        CHECK(st == PLTX_E_FULL && rec.commits == 2796202u && rec.at == at);
+        CHECK(pltx_rec_row(&rec, 1e9, v, NULL) == PLTX_E_STOPPED);
+    }
+#endif
 }
 
 #if PLTX_SLOT == 2
@@ -156,6 +175,12 @@ static void mixed(const char *dir) {
         v[0] = (int16_t)(i / 4000);
         v[1] = (int16_t)(next() & 0xffff);
         f[2] = (float)(1.0 + 0.001 * (double)(next() % 1000));
+        /* Values whose widening to binary64 must not depend on the FPU: denormals, NaN, infinities, -0. */
+        if (i % 1000 == 1) {
+            static const uint32_t special[6] = {0x00000001u, 0x007FFFFFu, 0x7FC00000u, 0xFF800000u, 0x80000000u,
+                                                0x80000001u};
+            memcpy(&f[2], &special[(i / 1000) % 6], 4);
+        }
         v[3] = (int16_t)(i > 5000 && i < 9000);
         f[4] = i % 50 < 25 ? 21.5f : -0.0f;
         d[0] = v[0];

@@ -15,14 +15,20 @@ build/rec_test_small: pltx_rec.c pltx_rec.h test/rec_test.c
 	mkdir -p build/small
 	$(CC) $(WARN) $(CFLAGS) -DPLTX_SMALL -DPLTX_PAGE=32 -DPLTX_ROUNDS=4 -o $@ pltx_rec.c test/rec_test.c -lm
 
+# The smallest page and segment: one row per page, one page per commit.
+build/rec_test_tiny: pltx_rec.c pltx_rec.h test/rec_test.c
+	mkdir -p build/tiny
+	$(CC) $(WARN) $(CFLAGS) -DPLTX_PAGE=1 -DPLTX_ROUNDS=1 -o $@ pltx_rec.c test/rec_test.c -lm
+
 build/example: pltx_rec.c pltx_rec.h example.c
 	mkdir -p build
 	$(CC) $(WARN) $(CFLAGS) -o $@ pltx_rec.c example.c
 
-test: build/rec_test build/rec_test_mixed build/rec_test_small build/example
+test: build/rec_test build/rec_test_mixed build/rec_test_small build/rec_test_tiny build/example
 	./build/rec_test build 30
 	./build/rec_test_mixed build mixed
 	./build/rec_test_small build/small 10
+	./build/rec_test_tiny build/tiny 2
 	cd build && ./example
 
 clean:

@@ -13,6 +13,8 @@ const EDGE: u64 = 64 << 10;
 const BATCH: usize = 32;
 /// Decoded group indexes kept in memory.
 const INDEX_CACHE: usize = 4096;
+/// Index entries kept in memory across all cached indexes (about 64 bytes each).
+const INDEX_ENTRIES: usize = 1 << 20;
 /// An unfinished file larger than this gets a warning before its commit chain is walked.
 pub const LARGE_UNFINISHED: u64 = 64 << 20;
 
@@ -187,6 +189,31 @@ pub fn parse_catalog(cat: &[Value]) -> io::Result<Vec<Channel>> {
     Ok(out)
 }
 
+/// FORMAT.md's `enum` rule (numeric channels only, unique finite codes), as a problem description.
+pub(crate) fn enum_problem(c: &Channel) -> Option<String> {
+    if c.labels.is_empty() {
+        return None;
+    }
+    if c.kind != Kind::Numeric {
+        return Some(format!(
+            "channel {:?}: enum is only allowed on numeric channels",
+            c.name
+        ));
+    }
+    let mut codes: Vec<f64> = c.labels.iter().map(|l| l.0).collect();
+    if codes.iter().any(|x| !x.is_finite()) {
+        return Some(format!(
+            "channel {:?}: enum codes must be finite numbers",
+            c.name
+        ));
+    }
+    codes.sort_by(f64::total_cmp);
+    if codes.windows(2).any(|w| w[0] == w[1]) {
+        return Some(format!("channel {:?}: enum codes must be unique", c.name));
+    }
+    None
+}
+
 impl<S: Source> Reader<S> {
     pub fn open(src: S) -> io::Result<Self> {
         Self::open_with(src, &Options::default())
@@ -307,6 +334,8 @@ impl<S: Source> Reader<S> {
         self.dirs = None;
         self.overview = None;
         self.floor = f64::NEG_INFINITY;
+        // Commits walked below; all of them are marked broken when this chain turns out to be unusable.
+        let mut visited = vec![];
         if &tail[..4] == b"END3" {
             let (root_at, root_len) = (u64_at(&tail, 4), u32_at(&tail, 12) as u64);
             let dir_len = if &tail[16..20] == b"DIR3" {
@@ -364,7 +393,6 @@ impl<S: Source> Reader<S> {
             let mut tail = tail;
             let mut pos = pos;
             self.floor = opt.live_since;
-            let mut visited = vec![];
             let walked = (|| -> io::Result<()> {
                 loop {
                     visited.push(pos);
@@ -406,7 +434,7 @@ impl<S: Source> Reader<S> {
             self.finalized = false;
         }
         let mut prev = f64::NEG_INFINITY;
-        for s in &segments {
+        let checked = segments.iter().try_for_each(|s| {
             ensure(
                 s.start.is_finite() && s.end.is_finite() && prev <= s.start && s.start <= s.end,
                 "segment times are out of order",
@@ -419,6 +447,11 @@ impl<S: Source> Reader<S> {
                 "segment directory is out of bounds",
             )?;
             prev = s.end;
+            Ok(())
+        });
+        if let Err(e) = checked {
+            broken.extend(visited);
+            return Err(e);
         }
         self.segments = segments;
         self.end = end;
@@ -514,7 +547,8 @@ impl<S: Source> Reader<S> {
     }
 
     /// Earliest offset a block of segment `j` may start at: after the previous segment's commit.
-    fn lower(&self, j: usize) -> u64 {
+    /// The first byte segment `j` may use: blocks of a segment lie after the previous segment's commit.
+    pub(crate) fn lower(&self, j: usize) -> u64 {
         match j {
             0 => self.data_start,
             _ => self.segments[j - 1].dir + 12 * self.channels.len().div_ceil(64) as u64 + FOOTER,
@@ -613,6 +647,10 @@ impl<S: Source> Reader<S> {
                 });
             }
             let entries = Arc::new(entries);
+            let held: usize = cache.values().map(|e| e.len()).sum();
+            if held + entries.len() > INDEX_ENTRIES {
+                cache.clear();
+            }
             cache.insert(at, entries.clone());
             out[i] = Some(entries);
         }
@@ -647,6 +685,7 @@ impl<S: Source> Reader<S> {
                 ensure(
                     g.iter().all(|e| {
                         e.t.0 >= self.lower(s)
+                            && e.local < 64
                             && e.first >= seg.start
                             && e.last <= seg.end
                             && e.first <= e.last
@@ -850,6 +889,12 @@ impl<S: Source> Reader<S> {
                     (14..=14 + 64 * l.bins).contains(&l.len),
                     "overview level has an invalid size",
                 )?;
+                // Levels come after the data they summarise and before their index.
+                ensure(
+                    l.off >= self.lower(self.segments.len())
+                        && l.off.checked_add(l.len as u64).is_some_and(|e| e <= at),
+                    "overview level is out of bounds",
+                )?;
                 Ok(l)
             })
             .collect()
@@ -868,6 +913,11 @@ impl<S: Source> Reader<S> {
         )?;
         let t = floats(&decode(&b[8..8 + k], n, 8)?);
         let v = floats(&decode(&b[8 + k..], n, 8)?);
+        let (lo, hi) = self.span().unwrap_or((f64::NAN, f64::NAN));
+        ensure(
+            t.iter().all(|x| (lo..=hi).contains(x)) && t.windows(2).all(|w| w[0] <= w[1]),
+            "overview times are outside the recording or out of order",
+        )?;
         Ok((t, v))
     }
 
@@ -885,9 +935,6 @@ impl<S: Source> Reader<S> {
     }
     pub(crate) fn raw_many(&self, wants: &[(u64, usize)]) -> io::Result<Vec<Vec<u8>>> {
         self.fetch_many(wants)
-    }
-    pub(crate) fn data_start(&self) -> u64 {
-        self.data_start
     }
     pub(crate) fn overview_ref(&self) -> Option<(u64, usize)> {
         self.overview

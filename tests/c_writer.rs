@@ -113,3 +113,8 @@ fn c_writer_mixed_channels() {
 fn c_writer_small_build() {
     check("small/sensors", 8);
 }
+
+#[test]
+fn c_writer_one_row_pages() {
+    check("tiny/sensors", 8);
+}

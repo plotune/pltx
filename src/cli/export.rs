@@ -104,7 +104,11 @@ pub(super) fn export<S: Source>(
         names.iter().map(|n| channel(r, n)).collect::<Res<_>>()?
     };
     if ids.is_empty() {
-        return fail("name channels with -c, or use --all for every numeric channel");
+        return fail(if all {
+            "this file has no numeric channels; export a CAN channel with -c"
+        } else {
+            "name channels with -c, or use --all for every numeric channel"
+        });
     }
     let cans = ids
         .iter()
@@ -118,13 +122,15 @@ pub(super) fn export<S: Source>(
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_lowercase();
-    let format = format
-        .map(str::to_lowercase)
-        .unwrap_or(if ext == "parquet" || ext == "pq" {
-            "parquet".into()
-        } else {
-            "csv".into()
-        });
+    let format =
+        match (format.map(str::to_lowercase), ext.as_str()) {
+            (Some(f), _) => f,
+            (None, "parquet" | "pq") => "parquet".into(),
+            (None, "csv") => "csv".into(),
+            (None, _) => return fail(
+                "cannot tell the format from the output name; use .csv or .parquet, or --format",
+            ),
+        };
     if !matches!(format.as_str(), "csv" | "parquet") {
         return fail(format!("unknown format {format:?}; use csv or parquet"));
     }

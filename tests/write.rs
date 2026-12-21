@@ -307,3 +307,98 @@ fn stored_overview_matches_a_scan() {
         }
     }
 }
+
+/// Start offsets of the CRC-valid commit blocks in a file.
+fn commits(file: &[u8]) -> Vec<usize> {
+    (0..file.len().saturating_sub(39))
+        .filter(|&i| {
+            &file[i + 4..i + 8] == b"CMT3"
+                && crc32fast::hash(&file[i + 4..i + 40]).to_le_bytes() == file[i..i + 4]
+        })
+        .collect()
+}
+
+#[test]
+fn finalize_keeps_a_damaged_tail_unless_forced() {
+    let ch = [numeric_channel("a", None)];
+    let opts = WriterOptions {
+        segment_samples: 10,
+        ..Default::default()
+    };
+    let mut w = Writer::new(vec![], &ch, &opts).unwrap();
+    for i in 0..1000 {
+        w.push(0, i as f64, i as f64).unwrap();
+    }
+    let file = w.finish().unwrap();
+    let cs = commits(&file);
+    assert_eq!(cs.len(), 100);
+    // As a logger leaves it: no root index. Then break the commit of segment 50.
+    let mut raw = file[..cs[99] + 40].to_vec();
+    raw[cs[50] + 20] ^= 0xff;
+    let r = Reader::open(Bytes(raw.clone())).unwrap();
+    assert_eq!(r.segments().len(), 50);
+    assert!(!verify(Bytes(raw.clone())).ok());
+    let path = std::env::temp_dir().join(format!("pltx-damaged-{}.pltx", std::process::id()));
+    std::fs::write(&path, &raw).unwrap();
+    let e = finalize(&path, false).unwrap_err().to_string();
+    assert!(e.contains("intact commit blocks"), "{e}");
+    assert_eq!(std::fs::read(&path).unwrap(), raw);
+    let forced = pltx::finalize_with(
+        &path,
+        &pltx::FinalizeOptions {
+            force: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(forced.dropped > 0);
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn a_damaged_first_commit_opens_in_linear_time() {
+    let ch = [numeric_channel("a", None)];
+    let opts = WriterOptions {
+        segment_samples: 1,
+        ..Default::default()
+    };
+    let mut w = Writer::new(vec![], &ch, &opts).unwrap();
+    for i in 0..20_000 {
+        w.push(0, i as f64, 0.0).unwrap();
+    }
+    let file = w.finish().unwrap();
+    let cs = commits(&file);
+    let mut raw = file[..cs[cs.len() - 1] + 40].to_vec();
+    // Segment 0's commit gets a NaN start time with a valid CRC: every chain through it fails a late check.
+    let c = cs[0];
+    raw[c + 8..c + 16].copy_from_slice(&f64::NAN.to_le_bytes());
+    let crc = crc32fast::hash(&raw[c + 4..c + 40]);
+    raw[c..c + 4].copy_from_slice(&crc.to_le_bytes());
+    let t = std::time::Instant::now();
+    let _ = Reader::open(Bytes(raw));
+    assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
+}
+
+#[test]
+fn enum_rules_are_enforced_on_write() {
+    use pltx::serde_json::json;
+    let o = WriterOptions::default();
+    assert!(Writer::new(
+        vec![],
+        &[json!({"name": "e", "enum": [[0, "a"], [0, "b"]]})],
+        &o
+    )
+    .is_err());
+    assert!(Writer::new(
+        vec![],
+        &[json!({"name": "c", "kind": "can", "enum": [[1, "x"]]})],
+        &o
+    )
+    .is_err());
+    assert!(Writer::new(
+        vec![],
+        &[json!({"name": "e", "enum": [[0, "a"], [1, "b"]]})],
+        &o
+    )
+    .is_ok());
+}

@@ -31,8 +31,8 @@ whole file, from disk or from object storage.
   can draw a whole recording from one small read.
 - **Small on embedded devices.** The C writer needs no `malloc` and no compression library: about 8 KB of state and
   3.4 KB of code.
-- **Checked end to end.** Every block carries a CRC32, and `pltx verify` checks all of them, every pointer and the time
-  order.
+- **Checked end to end.** The catalog, every page, index and commit carries a CRC32, and `pltx verify` checks all of
+  them, every pointer and the time order.
 - **Simple and open.** One [specification](FORMAT.md) that fits on a few pages, [conformance files](conformance) with
   the exact results a reader must return, and an Apache-2.0 license.
 
@@ -125,8 +125,9 @@ until it has run on a real board.
 | [`FORMAT.md`](FORMAT.md) | | The specification, revision 3 | |
 | [`conformance/`](conformance) | | Synthetic files and expected results for other implementations | |
 
-Commands that write a file never replace an existing one. Every command takes `--json` and then prints exactly one JSON
-object, so scripts and agents can rely on the output. Run `pltx --help` for the details.
+Commands that write a file never replace an existing one. With `--json`, every command (other than `--help` and
+`--version`) prints exactly one JSON object, errors included, so scripts and agents can rely on the output. Run
+`pltx --help` for the details.
 
 ## When to use something else
 
@@ -146,7 +147,8 @@ PLTX is built for time series of numbers and CAN frames. Other formats are bette
 way in the future. A file starts with `PLTX`, the revision and a compressed JSON catalog. Samples live in pages of up
 to 2,048 values with simple codecs (constant, raw, byte-plane [Zstandard](https://facebook.github.io/zstd/), delta
 times, bit-packed integers, CAN frames). Pages are grouped into segments, each ending in a commit. A finished file adds
-a root index and, optionally, a directory copy and overview levels. All numbers are little-endian.
+a root index and, optionally, a directory copy and overview levels. All numbers are little-endian, and every block
+except the small segment directories carries a CRC32.
 
 Writing a reader in another language? Start with the [conformance files](conformance).
 

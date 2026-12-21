@@ -216,8 +216,8 @@ impl Source for Http {
     }
 }
 
-/// S3 settings, read from the standard AWS environment variables.
-#[derive(Clone, Debug, Default)]
+/// S3 settings, read from the standard AWS environment variables. `Debug` hides the secret key and session token.
+#[derive(Clone, Default)]
 pub struct S3Config {
     pub access_key: String,
     pub secret_key: String,
@@ -225,6 +225,21 @@ pub struct S3Config {
     pub region: String,
     /// For R2, MinIO and other S3-compatible services. Path-style addressing is used when set.
     pub endpoint: Option<String>,
+}
+
+impl std::fmt::Debug for S3Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3Config")
+            .field("access_key", &self.access_key)
+            .field("secret_key", &"[redacted]")
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "[redacted]"),
+            )
+            .field("region", &self.region)
+            .field("endpoint", &self.endpoint)
+            .finish()
+    }
 }
 
 impl S3Config {
@@ -432,7 +447,9 @@ pub fn open_any(location: &str) -> io::Result<Box<dyn Source>> {
     if location.starts_with("s3://") {
         return Ok(Box::new(s3(location, &S3Config::from_env()?)?));
     }
-    Ok(Box::new(crate::LocalFile::open(location)?))
+    let f = crate::LocalFile::open(location)
+        .map_err(|e| io::Error::new(e.kind(), format!("{location}: {e}")))?;
+    Ok(Box::new(f))
 }
 
 #[cfg(test)]

@@ -23,7 +23,8 @@ Notes for AI agents that read PLTX files with this tool, and for agents that cha
   estimated size; add `--scan` only if reading that much is acceptable.
 - `verify` checks every checksum, pointer and time order. A file that fails it may still be partly readable.
 - `finalize` changes the file in place. Use it only on a local copy that no recorder is writing. It also adds a
-  1,024-bin overview to files that have none.
+  1,024-bin overview to files that have none. If the tail it would drop still holds intact commits, the file is
+  damaged: it stops and says so. Report that; use `--force` only when told to.
 - `import`, `cut`, `merge`, `export` and `read -o` write a new local file, refuse to replace an existing one, and
   remove their output again when they fail. `merge` keeps every
   sample of every input, so samples present in two inputs appear twice; `cut` the inputs first if they overlap.

@@ -158,6 +158,37 @@ static uint64_t bits(double d) {
 
 static void putf64(sink *s, double d) { put64(s, bits(d)); }
 
+#if PLTX_SLOT == 4
+static double from_bits(uint64_t u) {
+    double d;
+    memcpy(&d, &u, 8);
+    return d;
+}
+
+/* float32 to binary64 by bits: exact for every value, including denormals and NaN payloads, whatever the FPU's
+ * flush-to-zero or fast-math settings. */
+static double widen(const uint8_t *p) {
+    uint32_t u;
+    uint64_t sign, man;
+    int exp;
+    memcpy(&u, p, 4);
+    sign = (uint64_t)(u >> 31) << 63;
+    exp = (int)((u >> 23) & 0xFFu);
+    man = u & 0x7FFFFFu;
+    if (exp == 0xFF) return from_bits(sign | 0x7FF0000000000000u | (man << 29));
+    if (exp == 0) {
+        if (!man) return from_bits(sign);
+        exp = 1;
+        while (!(man & 0x800000u)) {
+            man <<= 1;
+            exp--;
+        }
+        man &= 0x7FFFFFu;
+    }
+    return from_bits(sign | ((uint64_t)(exp - 127 + 1023) << 52) | (man << 29));
+}
+#endif
+
 /* A content generator: writes the block content into the sink. */
 typedef void (*gen_fn)(sink *s, const void *ctx);
 
@@ -390,15 +421,12 @@ typedef struct {
 
 static double value(const pltx_rec *r, uint32_t ch, int i) {
     const uint8_t *p = r->values + ((size_t)i * r->channels + ch) * PLTX_SLOT;
-    if (r->type[ch] == PLTX_FLOAT32) {
-        float f;
-        memcpy(&f, p, 4);
-        return (double)f;
-    } else {
-        int16_t v;
-        memcpy(&v, p, 2);
-        return (double)v;
-    }
+    int16_t v;
+#if PLTX_SLOT == 4
+    if (r->type[ch] == PLTX_FLOAT32) return widen(p);
+#endif
+    memcpy(&v, p, 2);
+    return (double)v;
 }
 
 static void value_page(sink *s, const void *p) {
@@ -434,8 +462,10 @@ static int write_round(pltx_rec *r) {
     uint32_t ch;
     int i, n = r->fill, same = 1;
     t.r = r;
+#if PLTX_PAGE > 1
     for (i = 1; i < n; i++)
         if (bits(r->times[i]) != bits(r->times[0])) same = 0;
+#endif
     if (same) {
         t.tag = 'C';
     } else {
@@ -602,12 +632,12 @@ pltx_status pltx_rec_open(pltx_rec *r, pltx_write_fn write, void *user, const pl
     if (!r) return PLTX_E_ARG;
     memset(r, 0, sizeof *r);
     if (!write || !channels || count < 1 || count > PLTX_MAX_CHANNELS) return fail(r, PLTX_E_ARG);
-    /* created is Unix seconds: refuse non-finite values and values far beyond year 5000 (e.g. microseconds). */
-    if (created >= 0 && (!finite(created) || created > 1e11)) return fail(r, PLTX_E_ARG);
+    /* created is Unix seconds: refuse NaN, infinities and values far beyond year 5000 (e.g. microseconds). */
+    if (!finite(created) || created > 1e11) return fail(r, PLTX_E_ARG);
     r->write = write;
     r->user = user;
     r->channels = count;
-    r->last_time = -1.0 / 0.0;
+    r->last_time = -1.7976931348623157e308; /* lowest finite double: every finite time passes */
     for (i = 0; i < count; i++) {
         if (!channels[i].name || !channels[i].name[0] || !utf8_ok(channels[i].name)) return fail(r, PLTX_E_ARG);
         if (channels[i].unit && !utf8_ok(channels[i].unit)) return fail(r, PLTX_E_ARG);
@@ -633,23 +663,30 @@ pltx_status pltx_rec_open(pltx_rec *r, pltx_write_fn write, void *user, const pl
 
 pltx_status pltx_rec_row(pltx_rec *r, double time, const int16_t *int16_values, const float *float_values) {
     uint32_t ch;
-    if (!r || !r->write) return PLTX_E_ARG;
+#if PLTX_SLOT != 4
+    (void)float_values;
+#endif
+    if (!r) return PLTX_E_ARG;
     if (r->status) return PLTX_E_STOPPED;
+    if (!r->write) return PLTX_E_ARG;
+    /* Stop before buffering rows that could never be committed. */
+    if (r->commits >= PLTX_MAX_SEGMENTS) return fail(r, PLTX_E_FULL);
     if (!finite(time) || time < r->last_time) return PLTX_E_TIME;
     for (ch = 0; ch < r->channels; ch++) {
         uint8_t *p = r->values + ((size_t)r->fill * r->channels + ch) * PLTX_SLOT;
+#if PLTX_SLOT == 4
         if (r->type[ch] == PLTX_FLOAT32) {
             if (!float_values) return PLTX_E_ARG;
             memcpy(p, &float_values[ch], 4);
-        } else {
-            if (!int16_values) return PLTX_E_ARG;
-            memcpy(p, &int16_values[ch], 2);
+            continue;
         }
+#endif
+        if (!int16_values) return PLTX_E_ARG;
+        memcpy(p, &int16_values[ch], 2);
     }
     r->times[r->fill++] = time;
     r->last_time = time;
     if (r->fill == PLTX_PAGE) {
-        if (r->rounds == PLTX_ROUNDS - 1 && r->commits >= PLTX_MAX_SEGMENTS) return fail(r, PLTX_E_FULL);
         if (write_round(r)) return fail(r, PLTX_E_WRITE);
         if (r->rounds == PLTX_ROUNDS && end_segment(r)) return fail(r, PLTX_E_WRITE);
     }
@@ -657,8 +694,9 @@ pltx_status pltx_rec_row(pltx_rec *r, double time, const int16_t *int16_values, 
 }
 
 pltx_status pltx_rec_commit(pltx_rec *r) {
-    if (!r || !r->write) return PLTX_E_ARG;
+    if (!r) return PLTX_E_ARG;
     if (r->status) return PLTX_E_STOPPED;
+    if (!r->write) return PLTX_E_ARG;
     if ((r->fill || r->rounds) && r->commits >= PLTX_MAX_SEGMENTS) return fail(r, PLTX_E_FULL);
     if (r->fill && write_round(r)) return fail(r, PLTX_E_WRITE);
     if (end_segment(r)) return fail(r, PLTX_E_WRITE);

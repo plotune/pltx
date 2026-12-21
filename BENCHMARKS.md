@@ -27,8 +27,13 @@ pltx cut t.pltx -o rewritten.pltx     # the same with random.pltx
 
 ## Reading from object storage
 
-The typical file from above after `pltx finalize`, served by a local HTTP server that supports byte ranges. Reading 10
-seconds of one channel from the middle of the hour (`pltx read URL -c engine.speed --from 1800 --to 1810 --traffic`):
+The typical file from above after `pltx finalize`, served on the same machine by a small HTTP server that answers byte
+ranges (any static file server with range support will do). Reading 10 seconds of one channel from the middle of the
+hour:
+
+```sh
+pltx read http://127.0.0.1:8765/t.pltx -c engine.speed --from 1800 --to 1810 --traffic > /dev/null
+```
 
 | File | Requests | Bytes transferred |
 | --- | --- | --- |
@@ -41,7 +46,7 @@ reader walks back through every commit, one request each. Finalize files before 
 
 ## Speed on a local file
 
-The finalized typical file (40.2 MB):
+The finalized typical file (40.2 MB), timed with `time`:
 
 | Command | Time |
 | --- | --- |
