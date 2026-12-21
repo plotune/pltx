@@ -31,5 +31,7 @@ make -C c test
 ```
 
 Python: build the package with `maturin build` in `python/`, install the wheel and run `pytest python/tests`.
+When dependencies change, run `python third_party.py` in `python/` to refresh `THIRD_PARTY_NOTICES.txt`, which ships
+in the wheels.
 
 Test data must be synthetic. Never add a real recording to the repository.

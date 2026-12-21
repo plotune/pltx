@@ -230,28 +230,44 @@ pub fn import(ctx: &Ctx, input: &Path, name: Option<&str>, out: &Path, overview:
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "data".into());
     let lower: Vec<String> = head.iter().map(|h| h.to_lowercase()).collect();
-    let (catalog, series): (Vec<Value>, Vec<Series>) = if lower == ["channel", "time", "value"] {
+    let long =
+        lower == ["channel", "time", "value"] || lower == ["channel", "time", "value", "unit"];
+    let (catalog, series): (Vec<Value>, Vec<Series>) = if long {
         let mut names: Vec<String> = vec![];
+        let mut units: Vec<Option<String>> = vec![];
         let mut series: Vec<Series> = vec![];
         for (n, l) in lines {
             let f = fields(l);
-            if f.len() != 3 {
-                return fail(format!("line {n}: expected 3 fields"));
+            if f.len() != head.len() {
+                return fail(format!("line {n}: expected {} fields", head.len()));
             }
             let id = match names.iter().position(|x| *x == f[0]) {
                 Some(i) => i,
                 None => {
                     names.push(f[0].clone());
+                    units.push(None);
                     series.push(Series::default());
                     names.len() - 1
                 }
             };
+            if let Some(u) = f.get(3).map(|u| u.trim()).filter(|u| !u.is_empty()) {
+                match &units[id] {
+                    Some(prev) if prev != u => {
+                        return fail(format!(
+                            "line {n}: channel {:?} has unit {u:?} here and {prev:?} earlier",
+                            f[0]
+                        ))
+                    }
+                    _ => units[id] = Some(u.to_owned()),
+                }
+            }
             series[id].t.push(time_of(&f[1], n)?);
             series[id].v.extend(number(&f[2], n)?.to_le_bytes());
         }
         let cat = names
             .iter()
-            .map(|n| crate::numeric_channel(n, None))
+            .zip(&units)
+            .map(|(n, u)| crate::numeric_channel(n, u.as_deref()))
             .collect();
         (cat, series)
     } else if lower == ["time", "id", "bus", "flags", "len", "data"] {
@@ -295,8 +311,10 @@ pub fn import(ctx: &Ctx, input: &Path, name: Option<&str>, out: &Path, overview:
         if head.len() < 2 {
             return fail("expected a header with a time column and at least one channel column");
         }
-        let mut names: Vec<String> = head[1..].to_vec();
-        if names.len() == 1 && (lower[1] == "value" || name.is_some()) {
+        // "speed [km/h]" and "speed (km/h)" carry a unit.
+        let (mut names, units): (Vec<String>, Vec<Option<String>>) =
+            head[1..].iter().map(|h| split_unit(h)).unzip();
+        if names.len() == 1 && (names[0].eq_ignore_ascii_case("value") || name.is_some()) {
             names[0] = name.unwrap_or(&stem).to_owned();
         } else if name.is_some() {
             return fail("--name applies only to files with one value column");
@@ -321,7 +339,8 @@ pub fn import(ctx: &Ctx, input: &Path, name: Option<&str>, out: &Path, overview:
         }
         let cat = names
             .iter()
-            .map(|n| crate::numeric_channel(n, None))
+            .zip(&units)
+            .map(|(n, u)| crate::numeric_channel(n, u.as_deref()))
             .collect();
         (cat, series)
     };
@@ -336,6 +355,22 @@ pub fn import(ctx: &Ctx, input: &Path, name: Option<&str>, out: &Path, overview:
     let code = done(ctx, wr, out, catalog.len(), n, overview)?;
     guard.keep();
     Ok(code)
+}
+
+/// Split a column header such as `speed [km/h]` or `speed (km/h)` into name and unit.
+fn split_unit(h: &str) -> (String, Option<String>) {
+    let h = h.trim();
+    for (open, close) in [('[', ']'), ('(', ')')] {
+        if let Some(body) = h.strip_suffix(close) {
+            if let Some(at) = body.rfind(open) {
+                let (name, unit) = (body[..at].trim(), body[at + 1..].trim());
+                if !name.is_empty() && !unit.is_empty() {
+                    return (name.to_owned(), Some(unit.to_owned()));
+                }
+            }
+        }
+    }
+    (h.to_owned(), None)
 }
 
 /// Stable sort of a series by time (equal times keep their order).

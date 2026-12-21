@@ -54,7 +54,7 @@ To build from source: `cargo build --release --features cli`, or `maturin build`
 pltx info run.pltx                                   # channels, units, time span
 pltx read run.pltx -c speed --from 10 --to 20        # CSV on stdout
 pltx stats run.pltx -c speed -c temperature          # count, min, max, mean
-pltx import data.csv -o data.pltx                    # from CSV
+pltx import data.csv -o data.pltx                    # from CSV; "speed [km/h]" headers give units
 pltx export run.pltx --all -o run.parquet            # to CSV or Parquet
 ```
 

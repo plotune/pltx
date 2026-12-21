@@ -125,8 +125,9 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
-    /// Make a PLTX file from CSV: `time,value`, `channel,time,value`, `time,id,bus,flags,len,data` (CAN) or a wide
-    /// table with a time column and one column per channel. Times are seconds or ISO 8601 dates.
+    /// Make a PLTX file from CSV: `time,value`, `channel,time,value[,unit]`, `time,id,bus,flags,len,data` (CAN) or a
+    /// wide table with a time column and one column per channel. Times are seconds or ISO 8601 dates. Column headers
+    /// such as `speed [km/h]` or `speed (km/h)` give the unit.
     Import {
         input: PathBuf,
         #[arg(short, long)]

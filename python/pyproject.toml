@@ -9,7 +9,7 @@ description = "Read PLTX recordings (signals and CAN) into numpy arrays, locally
 readme = "README.md"
 requires-python = ">=3.9"
 license = "Apache-2.0"
-license-files = ["LICENSE", "NOTICE"]
+license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.txt"]
 dependencies = ["numpy>=1.21"]
 keywords = ["pltx", "can", "signals", "recording", "data-logger"]
 classifiers = [

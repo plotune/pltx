@@ -379,3 +379,47 @@ fn second_review_cli_behaviour() {
     assert_eq!(code, 1);
     assert!(err.contains("line 3"), "{err}");
 }
+
+#[test]
+fn import_takes_units_from_headers() {
+    let wide = temp(
+        "units.csv",
+        b"time,speed [km/h],temp (degC),gear\n0,1,2,3\n1,4,5,6\n",
+    );
+    let out = temp("units.pltx", b"");
+    std::fs::remove_file(&out).unwrap();
+    json(&["import", &wide, "-o", &out, "--json"]);
+    let v = json(&["info", &out, "--json"]);
+    let ch = &v["channels"];
+    assert_eq!(
+        (ch[0]["name"].as_str(), ch[0]["unit"].as_str()),
+        (Some("speed"), Some("km/h"))
+    );
+    assert_eq!(
+        (ch[1]["name"].as_str(), ch[1]["unit"].as_str()),
+        (Some("temp"), Some("degC"))
+    );
+    assert!(ch[2]["unit"].is_null());
+    let long = temp(
+        "units-long.csv",
+        b"channel,time,value,unit\na,0,1,V\na,1,2,\nb,0,3,A\n",
+    );
+    let out = temp("units-long.pltx", b"");
+    std::fs::remove_file(&out).unwrap();
+    json(&["import", &long, "-o", &out, "--json"]);
+    let v = json(&["info", &out, "--json"]);
+    assert_eq!(v["channels"][0]["unit"], "V");
+    assert_eq!(v["channels"][1]["unit"], "A");
+    let single = temp("single.csv", b"time,value [bar]\n0,1\n");
+    let out = temp("single.pltx", b"");
+    std::fs::remove_file(&out).unwrap();
+    json(&["import", &single, "-o", &out, "--json"]);
+    let v = json(&["info", &out, "--json"]);
+    assert_eq!(
+        (
+            v["channels"][0]["name"].as_str(),
+            v["channels"][0]["unit"].as_str()
+        ),
+        (Some("single"), Some("bar"))
+    );
+}

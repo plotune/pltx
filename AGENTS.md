@@ -28,7 +28,9 @@ Notes for AI agents that read PLTX files with this tool, and for agents that cha
 - `import`, `cut`, `merge`, `export` and `read -o` write a new local file, refuse to replace an existing one, and
   remove their output again when they fail. `merge` keeps every
   sample of every input, so samples present in two inputs appear twice; `cut` the inputs first if they overlap.
-- CSV given to `import` loses units and descriptions; the catalog of a file made by `cut` or `merge` keeps them.
+- `import` takes units from column headers such as `speed [km/h]` or `speed (km/h)`, or from a fourth `unit` column
+  in the `channel,time,value` layout; descriptions are not carried. The catalog of a file made by `cut` or `merge`
+  keeps everything.
 
 ## Changing this repository
 
