@@ -203,3 +203,96 @@ fn remote_cli_matches_local() {
     assert!(err.contains("traffic:"), "{err}");
     assert!(!out.contains("secret123") && !err.contains("secret123"));
 }
+
+fn csv(args: &[&str]) -> String {
+    let (code, out, err) = run(args);
+    assert_eq!(code, 0, "{err}");
+    out
+}
+
+#[test]
+fn import_reads_what_export_writes() {
+    let (file, _) = sample(3, 700, 100.0, true);
+    let p = temp("imp-src.pltx", &file);
+    let dir = std::path::Path::new(&p).parent().unwrap().to_owned();
+    let path = |n: &str| dir.join(n).to_string_lossy().into_owned();
+    // Several numeric channels in the long layout, then one CAN channel.
+    let all = path("imp-all.csv");
+    csv(&["export", &p, "--all", "-o", &all]);
+    let out = path("imp-num.pltx");
+    let v = json(&["import", &all, "-o", &out, "--json"]);
+    assert_eq!(v["overview_levels"], 3);
+    let can = path("imp-can.csv");
+    csv(&["export", &p, "-c", "can0", "-o", &can]);
+    let out_can = path("imp-can.pltx");
+    json(&["import", &can, "--name", "can0", "-o", &out_can, "--json"]);
+    for c in ["sine", "counter", "constant"] {
+        assert_eq!(csv(&["read", &p, "-c", c]), csv(&["read", &out, "-c", c]));
+    }
+    assert_eq!(
+        csv(&["read", &p, "-c", "can0"]),
+        csv(&["read", &out_can, "-c", "can0"])
+    );
+    // A wide table with a missing cell, ISO dates, and refusal to overwrite.
+    let wide = temp(
+        "wide.csv",
+        b"time,a,b\n2026-01-01T00:00:00Z,1,2\n2026-01-01T00:00:01Z,,3\n",
+    );
+    let out_w = path("wide.pltx");
+    let v = json(&["import", &wide, "-o", &out_w, "--json"]);
+    assert_eq!(v["samples"], 3);
+    let r = json(&["read", &out_w, "-c", "b", "--json"]);
+    assert_eq!(r["samples"][1][0], 1767225601.0);
+    let (code, _, err) = run(&["import", &wide, "-o", &out_w]);
+    assert_eq!(code, 1);
+    assert!(err.contains("already exists"), "{err}");
+}
+
+#[test]
+fn cut_and_merge_rebuild_the_original() {
+    let (file, _) = sample(4, 1000, 100.0, false);
+    let p = temp("cm.pltx", &file);
+    let dir = std::path::Path::new(&p).parent().unwrap().to_owned();
+    let path = |n: &str| dir.join(n).to_string_lossy().into_owned();
+    let (a, b, m) = (path("cm-a.pltx"), path("cm-b.pltx"), path("cm-m.pltx"));
+    json(&["cut", &p, "--to", "12.34", "-o", &a, "--json"]);
+    json(&["cut", &p, "--from", "12.35", "-o", &b, "--json"]);
+    let one = json(&[
+        "cut",
+        &p,
+        "--from",
+        "5",
+        "--to",
+        "6",
+        "-c",
+        "sine",
+        "-o",
+        &path("cm-1.pltx"),
+        "--json",
+    ]);
+    assert_eq!(one["channels"], 1);
+    assert_eq!(one["samples"], 101);
+    json(&["merge", &b, &a, "-o", &m, "--json"]);
+    assert_eq!(json(&["verify", &m, "--json"])["ok"], true);
+    for c in ["sine", "counter", "constant", "can0"] {
+        assert_eq!(
+            csv(&["read", &p, "-c", c]),
+            csv(&["read", &m, "-c", c]),
+            "{c}"
+        );
+    }
+    let (code, _, err) = run(&["merge", &m, "-o", &path("cm-x.pltx")]);
+    assert_ne!(code, 0, "{err}");
+}
+
+#[test]
+fn finalize_reports_overview_levels() {
+    let (file, _) = sample(2, 500, 100.0, true);
+    let p = temp("ovr.pltx", &file);
+    let v = json(&["finalize", &p, "--bins", "1024", "--bins", "4096", "--json"]);
+    assert_eq!(v["overview_levels"], 6);
+    let v = json(&["finalize", &p, "--json"]);
+    assert_eq!(v["already_finalized"], true);
+    let v = json(&["overview", &p, "-c", "sine", "--bins", "512", "--json"]);
+    assert_eq!(v["source"], "index");
+}

@@ -71,3 +71,37 @@ def test_command_is_installed():
     exe = pathlib.Path(sys.executable).parent / "pltx"
     out = subprocess.run([str(exe), "info", str(CONF / "numeric.pltx"), "--json"], capture_output=True, text=True, check=True)
     assert json.loads(out.stdout)["channels"][0]["name"] == "temperature"
+
+
+def test_writer_round_trip(tmp_path):
+    path = tmp_path / "w.pltx"
+    t = 1767225600.0 + np.arange(5000) / 100.0
+    speed = np.sin(np.arange(5000) * 0.01) * 50
+    frames = np.zeros(10, dtype=pltxfile.CAN_DTYPE)
+    frames["id"] = np.arange(10) + 0x100
+    frames["len"] = 3
+    frames["data"][:, :3] = 7
+    with pltxfile.Writer(path, [{"name": "speed", "unit": "km/h"}, "gear", {"name": "can0", "kind": "can"}],
+                         created=1767225600.0, segment_samples=1000) as w:
+        w.write("speed", t, speed)
+        w.write("gear", t[::100], np.arange(50) % 6)
+        w.write_can("can0", t[:10], frames)
+    f = pltxfile.open(path)
+    assert f.finalized
+    assert f.channels[0]["unit"] == "km/h"
+    rt, rv = f.read("speed")
+    assert np.array_equal(rt, t) and np.array_equal(rv, speed)
+    ct, cf = f.read("can0")
+    assert np.array_equal(cf, frames)
+    assert f.overview("speed", bins=1024)["source"] == "index"
+    assert pltxfile.verify(path)["ok"]
+
+
+def test_writer_refuses_time_going_back(tmp_path):
+    w = pltxfile.Writer(tmp_path / "bad.pltx", ["a"])
+    w.write("a", [1.0, 2.0], [0.0, 0.0])
+    with pytest.raises(ValueError):
+        w.write("a", [1.5], [0.0])
+    with pytest.raises(KeyError):
+        w.write("b", [3.0], [0.0])
+    w.close()

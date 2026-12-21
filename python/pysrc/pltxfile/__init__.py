@@ -1,8 +1,11 @@
-"""Read PLTX recordings into numpy arrays.
+"""Read and write PLTX recordings with numpy arrays.
 
     import pltxfile
     f = pltxfile.open("run.pltx")          # or https://... or s3://bucket/key
     t, v = f.read("speed", start=10, end=20)
+
+    with pltxfile.Writer("out.pltx", [{"name": "speed", "unit": "km/h"}]) as w:
+        w.write("speed", t, v)
 
 Times passed in (start, end) are seconds from the start of the recording, both
 inclusive. Returned times are the times stored in the file.
@@ -10,12 +13,14 @@ inclusive. Returned times are the times stored in the file.
 
 from __future__ import annotations
 
+import json
+
 import numpy as np
 
 from . import _pltxfile
 
-__all__ = ["open", "File", "verify", "finalize", "CAN_DTYPE"]
-__version__ = "0.1.0"
+__all__ = ["open", "File", "Writer", "verify", "finalize", "CAN_DTYPE"]
+__version__ = "0.2.0"
 
 #: Layout of one CAN or CAN FD frame returned by File.read for CAN channels.
 #: flags: bit 0 transmit, 1 FD, 2 extended identifier, 3 BRS, 4 ESI. data holds
@@ -110,6 +115,61 @@ def verify(location: str) -> dict:
     return _pltxfile.verify(str(location))
 
 
-def finalize(path, dry_run: bool = False) -> dict:
-    """Drop an incomplete tail and add the root index to a local file. Never use on a file still being written."""
-    return _pltxfile.finalize(str(path), dry_run)
+def finalize(path, dry_run: bool = False, overview=(1024,)) -> dict:
+    """Drop an incomplete tail, add the root index and overview levels to a local file.
+
+    overview lists bin counts (1024, 4096 or 16384); pass () for none. Never use on a file still being written.
+    """
+    return _pltxfile.finalize(str(path), dry_run, list(overview))
+
+
+class Writer:
+    """Write a new PLTX file.
+
+    channels is a list of names (numeric channels) or dicts with "name" and optionally "unit",
+    "description", "source", "enum" and "kind" ("numeric" or "can").
+
+    Samples go to the file in segments; each ends with a commit, so a file cut short stays readable
+    up to its last commit. Times must not decrease within a channel, and after a commit no channel
+    may go back before the latest committed time. close() writes the root index and, by default,
+    a 1,024-bin overview; using the writer in a with block closes it.
+    """
+
+    def __init__(self, path, channels, created: float | None = None, segment_samples: int = 1 << 20):
+        # Entries from File.channels carry None and [] for absent fields; leave those out of the catalog.
+        cat = [
+            {k: v for k, v in c.items() if v is not None and v != []} if isinstance(c, dict) else {"name": str(c)}
+            for c in channels
+        ]
+        self._kinds = {c["name"]: c.get("kind", "numeric") for c in cat}
+        self._w = _pltxfile.Writer(str(path), json.dumps(cat), created, segment_samples)
+
+    def write(self, name: str, times, values) -> None:
+        """Append samples to a numeric channel. times and values are sequences or arrays of equal length."""
+        t = np.ascontiguousarray(times, dtype="<f8")
+        v = np.ascontiguousarray(values, dtype="<f8")
+        if t.shape != v.shape or t.ndim != 1:
+            raise ValueError("times and values must be one-dimensional and of equal length")
+        self._w.write(name, t.tobytes(), v.tobytes())
+
+    def write_can(self, name: str, times, frames) -> None:
+        """Append CAN frames: frames is a structured array of CAN_DTYPE, one per time."""
+        t = np.ascontiguousarray(times, dtype="<f8")
+        f = np.ascontiguousarray(frames, dtype=CAN_DTYPE)
+        if t.ndim != 1 or f.shape != t.shape:
+            raise ValueError("times and frames must be one-dimensional and of equal length")
+        self._w.write_can(name, t.tobytes(), f.tobytes())
+
+    def commit(self) -> None:
+        """Write everything buffered now, followed by a commit."""
+        self._w.commit()
+
+    def close(self, overview=(1024,)) -> int:
+        """Finish the file. Returns its size in bytes."""
+        return self._w.close(list(overview))
+
+    def __enter__(self) -> "Writer":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()

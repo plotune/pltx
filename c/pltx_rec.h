@@ -38,7 +38,7 @@
 
 /* Define PLTX_SMALL for microcontrollers with very little RAM: a 64-byte CRC table instead of 1 KiB and a smaller
  * write buffer, at about half the checksum speed. A 2-channel build with PLTX_PAGE 32 and PLTX_ROUNDS 4 needs well
- * under 1 KiB of state. */
+ * under 1 KiB of state. Define PLTX_NO_HINT to leave out the short plain-text note written after the catalog. */
 
 #if PLTX_MAX_CHANNELS < 1 || PLTX_MAX_CHANNELS > 64
 #error "PLTX_MAX_CHANNELS must be 1 to 64"

@@ -1,7 +1,7 @@
 # PLTX
 
 **Your recordings stay readable without Plotune.** PLTX is an open, seekable file format for signal and CAN
-recordings. This repository holds the format description, a reader and command-line tool in Rust, a Python package,
+recordings. This repository holds the format description, a reader, writer and command-line tool in Rust, a Python package,
 and a small C writer for embedded data loggers. No account, no telemetry, no server: everything here works offline,
 on your own files and your own storage.
 
@@ -44,6 +44,21 @@ t, v = f.read("speed", start=10, end=20)      # seconds from the start, both inc
 print(f.stats("speed"))                        # count, min, max, mean
 ```
 
+Write a file from Python, or turn a CSV file into one:
+
+```python
+import numpy as np, pltxfile
+
+t = 1767225600.0 + np.arange(60_000) / 1000.0      # Unix seconds, 1 kHz
+with pltxfile.Writer("out.pltx", [{"name": "speed", "unit": "km/h"}, "gear"]) as w:
+    w.write("speed", t, np.sin(t) * 50 + 50)
+    w.write("gear", t[::1000], np.arange(60) % 6)
+```
+
+```sh
+pltx import data.csv -o data.pltx        # time,value / channel,time,value / CAN / wide tables
+```
+
 ## Commands
 
 | Command | What it does |
@@ -54,9 +69,12 @@ print(f.stats("speed"))                        # count, min, max, mean
 | `stats` | Count, minimum, maximum and mean from raw samples. |
 | `export` | CSV or Parquet, for one or more channels (`--all` for every numeric channel). |
 | `verify` | Checks every checksum, pointer and time order. |
-| `finalize` | Drops an incomplete tail left by a recorder that stopped, and adds the root index. |
+| `finalize` | Drops an incomplete tail left by a recorder that stopped, adds the root index and a 1,024-bin overview (`--bins`, `--no-overview`). |
+| `import` | Makes a PLTX file from CSV: the layouts `read` and `export` write, or a wide table with a time column and one column per channel. |
+| `cut` | Copies a time window, and optionally some channels, into a new file. |
+| `merge` | Combines files into one; channels with the same name are joined in time order (samples present in both files are kept twice). |
 
-Every command takes `--json`; stdout then carries only data, and warnings go to stderr. `--from` and `--to` are
+Commands that write a file never replace an existing one. Every command takes `--json`; stdout then carries only data, and warnings go to stderr. `--from` and `--to` are
 seconds from the start of the recording or ISO 8601 dates, both inclusive. `AGENTS.md` describes the rules an AI agent
 should follow when it reads recordings with this tool.
 

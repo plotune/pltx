@@ -1,5 +1,6 @@
 //! The `pltx` command.
 
+mod edit;
 mod export;
 mod time;
 
@@ -22,7 +23,7 @@ const SCAN_LIMIT: u64 = 16 << 20;
 #[command(
     name = "pltx",
     version,
-    about = "Read, check and finalize PLTX recordings. Files can be paths, http(s):// URLs or s3://bucket/key."
+    about = "Read, write, check and finalize PLTX recordings. Files to read can be paths, http(s):// URLs or s3://bucket/key."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -107,12 +108,56 @@ enum Cmd {
     },
     /// Check every checksum, pointer and time order. Exit code 1 when the file has problems.
     Verify { file: String },
-    /// Drop an incomplete tail and add the root index. Local files only; never on a file still being written.
+    /// Drop an incomplete tail, add the root index and an overview for plotting. Local files only; never on a file
+    /// still being written.
     Finalize {
         file: PathBuf,
         /// Report what would change without writing.
         #[arg(long)]
         dry_run: bool,
+        /// Overview bins per channel: 1024, 4096 or 16384. Repeat for several levels.
+        #[arg(long, default_values_t = [1024])]
+        bins: Vec<usize>,
+        /// Add no overview.
+        #[arg(long, conflicts_with = "bins")]
+        no_overview: bool,
+    },
+    /// Make a PLTX file from CSV: `time,value`, `channel,time,value`, `time,id,bus,flags,len,data` (CAN) or a wide
+    /// table with a time column and one column per channel. Times are seconds or ISO 8601 dates.
+    Import {
+        input: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Channel name for a file with a single value column or CAN frames (default: the file name).
+        #[arg(long)]
+        name: Option<String>,
+        /// Add no overview.
+        #[arg(long)]
+        no_overview: bool,
+    },
+    /// Copy a time window, and optionally some channels, into a new file.
+    Cut {
+        file: String,
+        /// Channels to keep (default: all).
+        #[arg(short, long)]
+        channel: Vec<String>,
+        #[command(flatten)]
+        window: Window,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Add no overview.
+        #[arg(long)]
+        no_overview: bool,
+    },
+    /// Combine files into one. Channels with the same name are joined in time order.
+    Merge {
+        #[arg(required = true, num_args = 2..)]
+        files: Vec<String>,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Add no overview.
+        #[arg(long)]
+        no_overview: bool,
     },
 }
 
@@ -191,8 +236,28 @@ fn open(file: &str) -> Res<Reader<Box<dyn Source>>> {
 }
 
 fn dispatch(cmd: &Cmd, ctx: &Ctx, traffic: &std::cell::Cell<Option<crate::Traffic>>) -> Res<i32> {
-    if let Cmd::Finalize { file, dry_run } = cmd {
-        return finalize(ctx, file, *dry_run);
+    match cmd {
+        Cmd::Finalize {
+            file,
+            dry_run,
+            bins,
+            no_overview,
+        } => {
+            let bins = if *no_overview { vec![] } else { bins.clone() };
+            return finalize(ctx, file, *dry_run, bins);
+        }
+        Cmd::Import {
+            input,
+            output,
+            name,
+            no_overview,
+        } => return edit::import(ctx, input, name.as_deref(), output, !no_overview),
+        Cmd::Merge {
+            files,
+            output,
+            no_overview,
+        } => return edit::merge(ctx, files, output, !no_overview),
+        _ => {}
     }
     if let Cmd::Verify { file } = cmd {
         let src = open_any(file)?;
@@ -206,7 +271,8 @@ fn dispatch(cmd: &Cmd, ctx: &Ctx, traffic: &std::cell::Cell<Option<crate::Traffi
         | Cmd::Read { file, .. }
         | Cmd::Overview { file, .. }
         | Cmd::Stats { file, .. }
-        | Cmd::Export { file, .. } => file,
+        | Cmd::Export { file, .. }
+        | Cmd::Cut { file, .. } => file,
         _ => unreachable!(),
     };
     let r = open(file)?;
@@ -236,6 +302,13 @@ fn dispatch(cmd: &Cmd, ctx: &Ctx, traffic: &std::cell::Cell<Option<crate::Traffi
             output,
             ..
         } => export::export(ctx, &r, channel, *all, format.as_deref(), window, output),
+        Cmd::Cut {
+            channel,
+            window,
+            output,
+            no_overview,
+            ..
+        } => edit::cut(ctx, &r, channel, window, output, !no_overview),
         _ => unreachable!(),
     };
     traffic.set(r.traffic());
@@ -714,15 +787,22 @@ fn verify(ctx: &Ctx, rep: &crate::Report) -> Res<i32> {
     Ok(code)
 }
 
-fn finalize(ctx: &Ctx, file: &std::path::Path, dry: bool) -> Res<i32> {
+fn finalize(ctx: &Ctx, file: &std::path::Path, dry: bool, bins: Vec<usize>) -> Res<i32> {
     if file.to_string_lossy().contains("://") {
         return fail("finalize works on local files only; download the file first");
     }
-    let f = crate::finalize(file, dry)?;
+    let f = crate::finalize_with(
+        file,
+        &crate::FinalizeOptions {
+            dry_run: dry,
+            overview: bins,
+        },
+    )?;
     if ctx.json {
         return emit(&json!({
             "already_finalized": f.already, "dry_run": dry, "dropped_bytes": f.dropped,
-            "segments": f.segments, "directory_copy": f.directory_copy, "size": f.size,
+            "segments": f.segments, "directory_copy": f.directory_copy,
+            "overview_levels": f.overview_levels, "size": f.size,
         }));
     }
     if f.already {
@@ -741,6 +821,9 @@ fn finalize(ctx: &Ctx, file: &std::path::Path, dry: bool) -> Res<i32> {
             },
             f.size
         );
+        if f.overview_levels > 0 {
+            println!("added {} overview levels", f.overview_levels);
+        }
     }
     Ok(0)
 }

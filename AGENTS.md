@@ -22,7 +22,11 @@ Notes for AI agents that read PLTX files with this tool, and for agents that cha
   data (`"source": "scan"`). For a large remote file without a matching index it stops with exit code 2 and the
   estimated size; add `--scan` only if reading that much is acceptable.
 - `verify` checks every checksum, pointer and time order. A file that fails it may still be partly readable.
-- `finalize` changes the file in place. Use it only on a local copy that no recorder is writing.
+- `finalize` changes the file in place. Use it only on a local copy that no recorder is writing. It also adds a
+  1,024-bin overview to files that have none.
+- `import`, `cut` and `merge` write a new local file and refuse to replace an existing one. `merge` keeps every
+  sample of every input, so samples present in two inputs appear twice; `cut` the inputs first if they overlap.
+- CSV given to `import` loses units and descriptions; the catalog of a file made by `cut` or `merge` keeps them.
 
 ## Changing this repository
 
@@ -30,7 +34,11 @@ Notes for AI agents that read PLTX files with this tool, and for agents that cha
 - FORMAT.md describes revision 3, which is frozen. Do not change the meaning of any byte; stop and ask instead.
 - Readers must never panic or return wrong data on damaged input: return an error. `tests/read.rs` flips random bits
   and truncates files to check this; keep those tests passing.
-- The crate's default features hold only the reader. Network, Parquet and the command sit behind the `cli` feature.
+- The crate's default features hold the reader and the writer. Network, Parquet and the command sit behind the `cli`
+  feature.
 - Network access exists only in `src/remote.rs`. Never print a URL's query string, a key or a signature.
-- Test data is synthetic, made by `tests/common/mod.rs`. Never commit a real recording.
+- Test data is synthetic, made by `tests/common/mod.rs`, the writer tests and the C tests. Never commit a real
+  recording.
+- Files written by the Rust writer must stay readable by every reader that follows FORMAT.md: single-segment
+  Zstandard frames with declared sizes, page blocks no larger than 5 + count × width bytes.
 - Run the checks listed in CONTRIBUTING.md before proposing a change.

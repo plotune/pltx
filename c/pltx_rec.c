@@ -273,6 +273,18 @@ static void catalog_frame(sink *s, const void *p) {
     catalog_json(s, f->c);
 }
 
+#ifndef PLTX_NO_HINT
+/* Plain text between the catalog and the first block. Readers skip it; `head` and `strings` show it. */
+static const char hint[] = "\n\nThis is a PLTX recording (revision 3): signals and CAN frames on one time axis.\n"
+                           "Read it with pltx, the open-source reader and command-line tool: "
+                           "https://github.com/plotune/pltx\n\n";
+
+static void hint_text(sink *s, const void *p) {
+    (void)p;
+    put(s, hint, sizeof hint - 1);
+}
+#endif
+
 static void header(sink *s, const void *p) {
     put(s, "PLTX", 4);
     put32(s, 3);
@@ -541,6 +553,9 @@ pltx_status pltx_rec_open(pltx_rec *r, pltx_write_fn write, void *user, const pl
     if (f.json_len > 131072) return fail(r, PLTX_E_ARG);
     cat_len = (uint32_t)measure(r, catalog_frame, &f, NULL) + 4;
     if (emit(r, header, &cat_len) || block(r, catalog_frame, &f, NULL, NULL)) return fail(r, PLTX_E_WRITE);
+#ifndef PLTX_NO_HINT
+    if (emit(r, hint_text, NULL)) return fail(r, PLTX_E_WRITE);
+#endif
     return PLTX_OK;
 }
 

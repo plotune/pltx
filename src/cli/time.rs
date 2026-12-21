@@ -32,7 +32,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 }
 
 /// YYYY-MM-DD, optionally followed by T or space, HH:MM[:SS[.fff]] and Z or ±HH:MM. No zone means UTC.
-fn iso_to_unix(s: &str) -> Option<f64> {
+pub fn iso_to_unix(s: &str) -> Option<f64> {
     let num = |a: &str| a.parse::<i64>().ok();
     let (y, m, d) = (num(&s[0..4])?, num(&s[5..7])?, num(&s[8..10])?);
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) {

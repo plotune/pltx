@@ -591,11 +591,16 @@ impl<S: Source> Reader<S> {
         id: usize,
         a: f64,
         b: f64,
+        only: Option<usize>,
         mut f: impl FnMut(Vec<(Arc<Vec<Entry>>, usize)>) -> io::Result<bool>,
     ) -> io::Result<()> {
         self.check_query(id, a, b)?;
         let first = self.segments.partition_point(|s| s.end < a);
         let last = self.segments.partition_point(|s| s.start <= b);
+        let (first, last) = match only {
+            Some(j) => (j.max(first), (j + 1).min(last)),
+            None => (first, last),
+        };
         let mut j = first;
         while j < last {
             let k = (j + BATCH).min(last);
@@ -628,12 +633,37 @@ impl<S: Source> Reader<S> {
         Ok(())
     }
 
+    /// Like [`Reader::pages`], limited to the pages stored in segment `j`. Segments may share a boundary time, so
+    /// copying a file segment by segment is the way to keep every sample exactly once.
+    pub fn segment_pages(
+        &self,
+        j: usize,
+        id: usize,
+        a: f64,
+        b: f64,
+        f: impl FnMut(Page) -> io::Result<bool>,
+    ) -> io::Result<()> {
+        ensure(j < self.segments.len(), "no such segment")?;
+        self.pages_in(id, a, b, Some(j), f)
+    }
+
     /// Call `f` with each page of channel `id` trimmed to [a, b], in time order. Return false from `f` to stop.
     pub fn pages(
         &self,
         id: usize,
         a: f64,
         b: f64,
+        f: impl FnMut(Page) -> io::Result<bool>,
+    ) -> io::Result<()> {
+        self.pages_in(id, a, b, None, f)
+    }
+
+    fn pages_in(
+        &self,
+        id: usize,
+        a: f64,
+        b: f64,
+        only: Option<usize>,
         mut f: impl FnMut(Page) -> io::Result<bool>,
     ) -> io::Result<()> {
         let width = if self.channels.get(id).map(|c| c.kind) == Some(Kind::Can) {
@@ -642,7 +672,7 @@ impl<S: Source> Reader<S> {
             8
         };
         let mut prev = f64::NEG_INFINITY;
-        self.entries_in(id, a, b, |list| {
+        self.entries_in(id, a, b, only, |list| {
             let mut wants = Vec::with_capacity(list.len() * 2);
             for (g, n) in &list {
                 ensure(
@@ -725,7 +755,7 @@ impl<S: Source> Reader<S> {
     /// Number of samples of channel `id` in [a, b]. Only pages cut by a limit are decoded.
     pub fn count(&self, id: usize, a: f64, b: f64) -> io::Result<u64> {
         let mut total = 0u64;
-        self.entries_in(id, a, b, |list| {
+        self.entries_in(id, a, b, None, |list| {
             let mut partial = vec![];
             for (g, n) in &list {
                 let e = &g[*n];
@@ -748,7 +778,7 @@ impl<S: Source> Reader<S> {
     /// Stored page bytes of channel `id` that a read of [a, b] would fetch.
     pub fn page_bytes(&self, id: usize, a: f64, b: f64) -> io::Result<u64> {
         let mut total = 0u64;
-        self.entries_in(id, a, b, |list| {
+        self.entries_in(id, a, b, None, |list| {
             total += list
                 .iter()
                 .map(|(g, n)| (g[*n].t.1 + g[*n].v.1) as u64)

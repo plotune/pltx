@@ -236,22 +236,126 @@ fn verify<'py>(py: Python<'py>, location: &str) -> PyResult<Bound<'py, PyDict>> 
 
 /// Finalize a local file. Returns a dict describing what changed.
 #[pyfunction]
-#[pyo3(signature = (path, dry_run=false))]
+#[pyo3(signature = (path, dry_run=false, overview=vec![1024]))]
 fn finalize<'py>(
     py: Python<'py>,
     path: std::path::PathBuf,
     dry_run: bool,
+    overview: Vec<usize>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let opts = pltx::FinalizeOptions { dry_run, overview };
     let f = py
-        .detach(move || pltx::finalize(&path, dry_run))
+        .detach(move || pltx::finalize_with(&path, &opts))
         .map_err(err)?;
     let d = PyDict::new(py);
     d.set_item("already_finalized", f.already)?;
     d.set_item("dropped_bytes", f.dropped)?;
     d.set_item("segments", f.segments)?;
     d.set_item("directory_copy", f.directory_copy)?;
+    d.set_item("overview_levels", f.overview_levels)?;
     d.set_item("size", f.size)?;
     Ok(d)
+}
+
+/// Writes a new file. The `pltxfile.Writer` class wraps this.
+#[pyclass(module = "pltxfile._pltxfile")]
+struct Writer {
+    w: Option<pltx::Writer<std::io::BufWriter<std::fs::File>>>,
+    path: std::path::PathBuf,
+    names: Vec<String>,
+}
+
+impl Writer {
+    fn get(
+        &mut self,
+        name: &str,
+    ) -> PyResult<(usize, &mut pltx::Writer<std::io::BufWriter<std::fs::File>>)> {
+        let id = self
+            .names
+            .iter()
+            .position(|n| n == name)
+            .ok_or_else(|| PyKeyError::new_err(format!("no channel named {name:?}")))?;
+        let w = self
+            .w
+            .as_mut()
+            .ok_or_else(|| PyValueError::new_err("the writer is closed"))?;
+        Ok((id, w))
+    }
+}
+
+fn floats(b: &[u8]) -> Vec<f64> {
+    b.chunks_exact(8)
+        .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+        .collect()
+}
+
+#[pymethods]
+impl Writer {
+    /// `catalog` is a JSON array of channel objects.
+    #[new]
+    #[pyo3(signature = (path, catalog, created=None, segment_samples=1 << 20))]
+    fn new(
+        path: std::path::PathBuf,
+        catalog: &str,
+        created: Option<f64>,
+        segment_samples: usize,
+    ) -> PyResult<Self> {
+        let cat: Vec<serde_json::Value> =
+            serde_json::from_str(catalog).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let names = pltx::parse_catalog(&cat)
+            .map_err(err)?
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        let opts = pltx::WriterOptions {
+            created,
+            segment_samples,
+            hint: true,
+        };
+        let w = pltx::Writer::create(&path, &cat, &opts).map_err(err)?;
+        Ok(Writer {
+            w: Some(w),
+            path,
+            names,
+        })
+    }
+
+    /// Times and values as little-endian float64 bytes.
+    fn write(&mut self, name: &str, times: &[u8], values: &[u8]) -> PyResult<()> {
+        let (id, w) = self.get(name)?;
+        w.push_many(id, &floats(times), &floats(values))
+            .map_err(err)
+    }
+
+    /// Times as float64 bytes, frames as 72-byte records.
+    fn write_can(&mut self, name: &str, times: &[u8], records: &[u8]) -> PyResult<()> {
+        let (id, w) = self.get(name)?;
+        w.push_can_records(id, &floats(times), records).map_err(err)
+    }
+
+    fn commit(&mut self) -> PyResult<()> {
+        match self.w.as_mut() {
+            Some(w) => w.commit().map_err(err),
+            None => Err(PyValueError::new_err("the writer is closed")),
+        }
+    }
+
+    /// Finish the file and add overview levels with these bin counts. Returns the file size.
+    fn close(&mut self, py: Python<'_>, overview: Vec<usize>) -> PyResult<u64> {
+        let Some(w) = self.w.take() else {
+            return Ok(std::fs::metadata(&self.path)?.len());
+        };
+        let path = self.path.clone();
+        py.detach(move || {
+            w.finish()?;
+            let opts = pltx::FinalizeOptions {
+                dry_run: false,
+                overview,
+            };
+            pltx::finalize_with(&path, &opts).map(|f| f.size)
+        })
+        .map_err(err)
+    }
 }
 
 /// Run the `pltx` command with these arguments. Returns the exit code.
@@ -263,6 +367,7 @@ fn cli_main(py: Python<'_>, argv: Vec<String>) -> i32 {
 #[pymodule]
 fn _pltxfile(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<File>()?;
+    m.add_class::<Writer>()?;
     m.add_function(wrap_pyfunction!(verify, m)?)?;
     m.add_function(wrap_pyfunction!(finalize, m)?)?;
     m.add_function(wrap_pyfunction!(cli_main, m)?)?;
