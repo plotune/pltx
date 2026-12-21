@@ -121,6 +121,10 @@ struct Fail(String, Value, i32);
 
 impl From<io::Error> for Fail {
     fn from(e: io::Error) -> Self {
+        // A closed pipe (`pltx read ... | head`) is the reader's choice, not an error: stop quietly.
+        if e.kind() == io::ErrorKind::BrokenPipe {
+            return Fail(String::new(), Value::Null, 0);
+        }
         Fail(e.to_string(), Value::Null, 1)
     }
 }
@@ -159,6 +163,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
     }
     match result {
         Ok(code) => code,
+        Err(Fail(msg, _, 0)) if msg.is_empty() => 0,
         Err(Fail(msg, extra, code)) => {
             if ctx.json {
                 let mut e = json!({ "message": msg });
@@ -252,7 +257,7 @@ impl Source for Shared<'_> {
 }
 
 fn emit(v: &Value) -> Res<i32> {
-    writeln!(io::stdout(), "{v}").map_err(|e| Fail(e.to_string(), Value::Null, 1))?;
+    writeln!(io::stdout(), "{v}")?;
     Ok(0)
 }
 
@@ -527,8 +532,7 @@ fn read<S: Source>(
         let out = io::stdout();
         let mut out = io::BufWriter::new(out.lock());
         export::csv_stream(r, &[id], a, b, &mut out)?;
-        out.flush()
-            .map_err(|e| Fail(e.to_string(), Value::Null, 1))?;
+        out.flush()?;
         return Ok(0);
     }
     let mut samples = vec![];

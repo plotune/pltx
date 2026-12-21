@@ -2,7 +2,9 @@
 
 use std::fs::File;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "remote")]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 /// Random access to the bytes of one file.
 pub trait Source: Send + Sync {

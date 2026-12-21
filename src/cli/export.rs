@@ -27,7 +27,7 @@ pub fn csv_stream<S: Source>(
         (false, true) => "channel,time,value",
         (false, false) => "time,value",
     };
-    writeln!(out, "{header}").map_err(io_fail)?;
+    writeln!(out, "{header}")?;
     let mut rows = 0u64;
     if a > b {
         return Ok(0);
@@ -65,7 +65,7 @@ pub fn csv_stream<S: Source>(
             Ok(true)
         })?;
         if let Some(e) = err {
-            return Err(io_fail(e));
+            return Err(e.into());
         }
     }
     Ok(rows)

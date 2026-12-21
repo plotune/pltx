@@ -60,6 +60,66 @@ Every command takes `--json`; stdout then carries only data, and warnings go to 
 seconds from the start of the recording or ISO 8601 dates, both inclusive. `AGENTS.md` describes the rules an AI agent
 should follow when it reads recordings with this tool.
 
+## Recording from C (experimental)
+
+[`c/pltx_rec.c`](c/pltx_rec.c) is a C99 writer for data loggers: no `malloc`, no compression library, append-only,
+int16 and float32 channels sampled together. It has not yet run on real hardware, so treat it as experimental. Copy
+`pltx_rec.c` and `pltx_rec.h` into your firmware and give it a write function:
+
+```c
+/* Record two int16 channels at 1 kHz for 10 seconds into example.pltx. SPDX-License-Identifier: Apache-2.0 */
+#include <stdio.h>
+
+#include "pltx_rec.h"
+
+static int write_file(void *user, const void *data, size_t len) {
+    return fwrite(data, 1, len, (FILE *)user) == len ? 0 : -1;
+}
+
+static pltx_rec rec; /* about 8 KB with the default macros; keep it out of the stack */
+
+int main(void) {
+    static const pltx_channel channels[2] = {
+        {"battery.voltage", "mV", PLTX_INT16},
+        {"motor.current", "mA", PLTX_INT16},
+    };
+    const double start = 1766300000.0; /* Unix seconds, from your clock */
+    FILE *f = fopen("example.pltx", "wb");
+    long i;
+    if (!f || pltx_rec_open(&rec, write_file, f, channels, 2, start) != PLTX_OK) return 1;
+    for (i = 0; i < 10000; i++) {
+        int16_t values[2];
+        values[0] = (int16_t)(12000 + i % 100); /* read your ADC here */
+        values[1] = (int16_t)(i % 500);
+        if (pltx_rec_row(&rec, start + (double)i / 1000.0, values, NULL) != PLTX_OK) return 1;
+    }
+    if (pltx_rec_commit(&rec) != PLTX_OK) return 1;
+    return fclose(f) == 0 ? 0 : 1;
+}
+```
+
+Data reaches the file in commits (every 4,096 rows with the default macros, and at `pltx_rec_commit`). After a power
+loss everything up to the last commit stays readable; `pltx finalize` removes the incomplete tail and adds the root
+index that makes remote reads cheap. Finalize before uploading: an unfinished file has no root index, so a remote
+reader walks the commit chain with one request per segment.
+
+Measured with the default macros, 8 int16 channels at 1 kHz for one hour (synthetic data, x86-64 Linux):
+
+| | Result |
+| --- | --- |
+| File size, slow signals with a few counts of noise | 40.9 MB |
+| File size, random 16-bit values (worst case) | 68.3 MB |
+| Writer state (`sizeof(pltx_rec)`) + CRC table | 8,256 + 1,024 bytes |
+| Deepest stack, from the compiler's stack-usage report, excluding your write function | about 0.9 KB |
+| Reading 10 s of one channel from a local S3-compatible server after `pltx finalize` | 4 requests, 343 KB |
+
+The compiler must have a 64-bit `double` (most 32-bit microcontroller toolchains do; 8-bit AVR toolchains such as the
+one shipped with the Arduino IDE do not, and the build stops with an error). For very small RAM, define `PLTX_SMALL`
+(64-byte CRC table) and lower `PLTX_PAGE` and `PLTX_ROUNDS`: 2 channels with `PLTX_PAGE=32 PLTX_ROUNDS=4` take 664 bytes
+of writer state on x86-64.
+
+`make -C c test` builds the tests, a small-memory build and this example.
+
 ## Where PLTX fits
 
 - **Embedded data loggers.** The C writer appends fixed blocks without `malloc` or a compression library. A recorder
