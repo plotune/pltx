@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="210" viewBox="0 0 960 210" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="13">
+  <title>Layout of a PLTX file: header and catalog, segments that each end with a commit, then the root index, overview and footer</title>
+  <rect x="0.5" y="0.5" width="959" height="209" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
+  <g stroke="#ffffff" stroke-width="2">
+    <rect x="20" y="46" width="70" height="56" rx="4" fill="#57606a"/>
+    <rect x="90" y="46" width="110" height="56" rx="4" fill="#0969da"/>
+    <rect x="200" y="46" width="45" height="56" rx="4" fill="#8c959f"/>
+    <rect x="245" y="46" width="200" height="56" rx="4" fill="#1a7f37"/>
+    <rect x="445" y="46" width="25" height="56" rx="4" fill="#bf8700"/>
+    <rect x="470" y="46" width="180" height="56" rx="4" fill="#1a7f37"/>
+    <rect x="650" y="46" width="25" height="56" rx="4" fill="#bf8700"/>
+    <rect x="675" y="46" width="100" height="56" rx="4" fill="#8250df"/>
+    <rect x="775" y="46" width="100" height="56" rx="4" fill="#bc4c00"/>
+    <rect x="875" y="46" width="65" height="56" rx="4" fill="#57606a"/>
+  </g>
+  <g fill="#ffffff" text-anchor="middle" font-weight="600">
+    <text x="55" y="79">PLTX</text>
+    <text x="145" y="79">catalog</text>
+    <text x="345" y="72">pages</text>
+    <text x="345" y="90" font-weight="400" font-size="12">time + values, ≤ 2,048 each</text>
+    <text x="560" y="79">pages</text>
+    <text x="725" y="79">root index</text>
+    <text x="825" y="79">overview</text>
+    <text x="907" y="79">END3</text>
+  </g>
+  <g fill="#24292f" font-size="12" text-anchor="middle">
+    <text x="55" y="32">revision 3</text>
+    <text x="145" y="32">channels (JSON)</text>
+    <text x="222" y="32">note</text>
+    <text x="725" y="32">all segments</text>
+    <text x="825" y="32">for plotting</text>
+    <text x="907" y="32">footer</text>
+    <text x="457" y="120">commit</text>
+    <text x="662" y="120">commit</text>
+  </g>
+  <g stroke="#8c959f" fill="none">
+    <path d="M245 134 v8 h230 v-8"/>
+    <path d="M480 134 v8 h195 v-8"/>
+    <path d="M680 134 v8 h260 v-8"/>
+  </g>
+  <g fill="#57606a" font-size="12" text-anchor="middle">
+    <text x="360" y="162">segment 1: readable as soon as</text>
+    <text x="360" y="178">its commit is written</text>
+    <text x="577" y="162">segment 2 …</text>
+    <text x="810" y="162">added when the file is finished:</text>
+    <text x="810" y="178">one small read finds any time window</text>
+  </g>
+</svg>

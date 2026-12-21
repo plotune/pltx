@@ -45,3 +45,14 @@ sim: pltx_rec.c pltx_rec.h sim/fw.c sim/gen.h sim/host.c sim/link.ld
 	arm-none-eabi-size build/sim/fw.elf
 
 .PHONY: sim
+
+# File sizes for one hour of 8 int16 channels at 1 kHz (see BENCHMARKS.md). Host only.
+bench: pltx_rec.c pltx_rec.h sim/gen.h sim/host.c
+	mkdir -p build/bench
+	$(CC) $(WARN) $(CFLAGS) -DROWS=3600000L -o build/bench/typical sim/host.c pltx_rec.c
+	$(CC) $(WARN) $(CFLAGS) -DROWS=3600000L -DGEN_RANDOM -o build/bench/random sim/host.c pltx_rec.c
+	./build/bench/typical build/bench/typical.pltx
+	./build/bench/random build/bench/random.pltx
+	@wc -c build/bench/typical.pltx build/bench/random.pltx
+
+.PHONY: bench

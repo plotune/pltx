@@ -1,53 +1,81 @@
-# PLTX
+<h1 align="center">PLTX</h1>
 
-**Your recordings stay readable without Plotune.** PLTX is an open, seekable file format for signal and CAN
-recordings. This repository holds the format description, a reader, writer and command-line tool in Rust, a Python package,
-and a small C writer for embedded data loggers. No account, no telemetry, no server: everything here works offline,
-on your own files and your own storage.
+<p align="center">
+  <b>An open file format for signal and CAN recordings.</b><br>
+  Seekable, safe against power loss, and readable straight from S3.
+</p>
 
-Started and maintained by Plotune. Licensed under Apache-2.0.
+<p align="center">
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
+  <a href="FORMAT.md"><img alt="Format: revision 3, frozen" src="https://img.shields.io/badge/format-revision%203%20(frozen)-2ea44f"></a>
+  <a href="#install"><img alt="Rust" src="https://img.shields.io/badge/Rust-reader%20%C2%B7%20writer%20%C2%B7%20CLI-b7410e"></a>
+  <a href="python"><img alt="Python 3.9+" src="https://img.shields.io/badge/Python-3.9%2B-3776ab"></a>
+  <a href="c"><img alt="C99 writer" src="https://img.shields.io/badge/C99-embedded%20writer-555555"></a>
+</p>
 
-## 60-second start
+PLTX stores numeric signals and raw CAN / CAN FD frames on one time axis. A data logger can write it with a few
+kilobytes of RAM; an engineer, a script or an AI agent can read any time window of any channel without loading the
+whole file, from disk or from object storage.
 
-Install the command (either one):
+<p align="center">
+  <img src="docs/layout.svg" alt="Layout of a PLTX file: header and catalog, segments that each end with a commit, then the root index, overview and footer" width="860">
+</p>
+
+## Why PLTX
+
+- **Survives power loss.** Data is written in segments that each end with a commit. A recording cut short stays
+  readable up to its last commit, and `pltx finalize` tidies it up.
+- **Cheap to read remotely.** A finished file ends with a root index. Reading 10 seconds from the middle of an hour-long
+  recording over HTTP ranges (S3, R2, any web server) takes 4 requests and about 340 KB ([benchmarks](BENCHMARKS.md)).
+- **Plots instantly.** An optional overview stores the first, minimum, maximum and last value per time bin, so a viewer
+  can draw a whole recording from one small read.
+- **Small on embedded devices.** The C writer needs no `malloc` and no compression library: about 8 KB of state and
+  3.4 KB of code.
+- **Checked end to end.** Every block carries a CRC32, and `pltx verify` checks all of them, every pointer and the time
+  order.
+- **Simple and open.** One [specification](FORMAT.md) that fits on a few pages, [conformance files](conformance) with
+  the exact results a reader must return, and an Apache-2.0 license.
+
+## Install
 
 ```sh
-pip install pltxfile          # Python package, includes the pltx command
-cargo install pltx --features cli
+pip install pltxfile                 # Python package; also installs the pltx command
+cargo install pltx --features cli    # the pltx command only
+cargo add pltx                       # Rust library
 ```
 
-Look inside a recording and read ten seconds of one channel:
+To build from source: `cargo build --release --features cli`, or `maturin build` in [`python/`](python).
+
+## Quickstart
+
+### Command line
 
 ```sh
-pltx info run.pltx
-pltx read run.pltx -c speed --from 10 --to 20            # CSV on stdout
-pltx read run.pltx -c speed --from 10 --to 20 --json     # at most 2,000 samples
+pltx info run.pltx                                   # channels, units, time span
+pltx read run.pltx -c speed --from 10 --to 20        # CSV on stdout
+pltx stats run.pltx -c speed -c temperature          # count, min, max, mean
+pltx import data.csv -o data.pltx                    # from CSV
+pltx export run.pltx --all -o run.parquet            # to CSV or Parquet
 ```
 
-Read straight from S3, Cloudflare R2 or MinIO, fetching only the bytes needed:
+Files on S3, Cloudflare R2 or MinIO open the same way; only the bytes needed are fetched:
 
 ```sh
 export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...
 export AWS_ENDPOINT_URL=https://<account>.r2.cloudflarestorage.com   # leave unset for AWS S3
-pltx stats s3://recordings/bench-07/run.pltx -c speed -c temperature
+pltx stats s3://recordings/bench-07/run.pltx -c speed
 ```
 
-A presigned URL or any HTTP server that supports byte ranges works the same way: `pltx info "https://..."`.
+Any HTTP server with byte ranges, or a presigned URL, works too: `pltx info "https://..."`.
 
-From Python, samples come back as numpy arrays:
-
-```python
-import pltxfile
-
-f = pltxfile.open("run.pltx")                 # or "s3://..." or "https://..."
-t, v = f.read("speed", start=10, end=20)      # seconds from the start, both inclusive
-print(f.stats("speed"))                        # count, min, max, mean
-```
-
-Write a file from Python, or turn a CSV file into one:
+### Python
 
 ```python
 import numpy as np, pltxfile
+
+f = pltxfile.open("run.pltx")                 # or "s3://..." or "https://..."
+t, v = f.read("speed", start=10, end=20)      # numpy arrays; seconds from the start, both inclusive
+print(f.stats("speed"))
 
 t = 1767225600.0 + np.arange(60_000) / 1000.0      # Unix seconds, 1 kHz
 with pltxfile.Writer("out.pltx", [{"name": "speed", "unit": "km/h"}, "gear"]) as w:
@@ -55,131 +83,87 @@ with pltxfile.Writer("out.pltx", [{"name": "speed", "unit": "km/h"}, "gear"]) as
     w.write("gear", t[::1000], np.arange(60) % 6)
 ```
 
-```sh
-pltx import data.csv -o data.pltx        # time,value / channel,time,value / CAN / wide tables
+Capturing CAN with [python-can](https://python-can.readthedocs.io)? See [the Python README](python/README.md#record-can-with-python-can).
+
+### Rust
+
+```rust
+use pltx::{numeric_channel, LocalFile, Reader, Writer, WriterOptions};
+
+let r = Reader::open(LocalFile::open("run.pltx")?)?;
+let id = r.find("speed").unwrap();
+let (start, _) = r.span().unwrap();
+let (t, v) = r.read(id, start, start + 10.0)?;
+
+let mut w = Writer::create("out.pltx", &[numeric_channel("speed", Some("km/h"))], &WriterOptions::default())?;
+for (t, v) in t.iter().zip(&v) {
+    w.push(0, *t, *v)?;
+}
+w.finish()?;
 ```
 
-## Commands
-
-| Command | What it does |
-|---|---|
-| `info` | Channels, units, kinds, time span, structure. `--counts` adds sample counts. |
-| `read` | Raw samples of one channel in a time window. CSV without a limit, or JSON (at most 2,000 samples, with `truncated` and `total`). |
-| `overview` | First, minimum, maximum and last value per time bin, for plots and for finding events. Uses the stored overview index when it matches, otherwise reads the raw data and says so. |
-| `stats` | Count, minimum, maximum and mean from raw samples. |
-| `export` | CSV or Parquet, for one or more channels (`--all` for every numeric channel). |
-| `verify` | Checks every checksum, pointer and time order. |
-| `finalize` | Drops an incomplete tail left by a recorder that stopped, adds the root index and a 1,024-bin overview (`--bins`, `--no-overview`). |
-| `import` | Makes a PLTX file from CSV: the layouts `read` and `export` write, or a wide table with a time column and one column per channel. |
-| `cut` | Copies a time window, and optionally some channels, into a new file. |
-| `merge` | Combines files into one; channels with the same name are joined in time order (samples present in both files are kept twice). |
-
-Commands that write a file never replace an existing one. Every command takes `--json`; stdout then carries only data, and warnings go to stderr. `--from` and `--to` are
-seconds from the start of the recording or ISO 8601 dates, both inclusive. `AGENTS.md` describes the rules an AI agent
-should follow when it reads recordings with this tool.
-
-## Recording from C (experimental)
-
-[`c/pltx_rec.c`](c/pltx_rec.c) is a C99 writer for data loggers: no `malloc`, no compression library, append-only,
-int16 and float32 channels sampled together. It has not yet run on real hardware, so treat it as experimental. Copy
-`pltx_rec.c` and `pltx_rec.h` into your firmware and give it a write function:
+### C, on a data logger
 
 ```c
-/* Record two int16 channels at 1 kHz for 10 seconds into example.pltx. SPDX-License-Identifier: Apache-2.0 */
-#include <stdio.h>
-
-#include "pltx_rec.h"
-
-static int write_file(void *user, const void *data, size_t len) {
-    return fwrite(data, 1, len, (FILE *)user) == len ? 0 : -1;
-}
-
-static pltx_rec rec; /* about 8 KB with the default macros; keep it out of the stack */
-
-int main(void) {
-    static const pltx_channel channels[2] = {
-        {"battery.voltage", "mV", PLTX_INT16},
-        {"motor.current", "mA", PLTX_INT16},
-    };
-    const double start = 1766300000.0; /* Unix seconds, from your clock */
-    FILE *f = fopen("example.pltx", "wb");
-    long i;
-    if (!f || pltx_rec_open(&rec, write_file, f, channels, 2, start) != PLTX_OK) return 1;
-    for (i = 0; i < 10000; i++) {
-        int16_t values[2];
-        values[0] = (int16_t)(12000 + i % 100); /* read your ADC here */
-        values[1] = (int16_t)(i % 500);
-        if (pltx_rec_row(&rec, start + (double)i / 1000.0, values, NULL) != PLTX_OK) return 1;
-    }
-    if (pltx_rec_commit(&rec) != PLTX_OK) return 1;
-    return fclose(f) == 0 ? 0 : 1;
-}
+static pltx_rec rec;
+pltx_rec_open(&rec, write_to_sd, &file, channels, 2, unix_time_now);
+pltx_rec_row(&rec, t, values, NULL);   /* once per sample row */
+pltx_rec_commit(&rec);                  /* before power-off */
 ```
 
-Data reaches the file in commits (every 4,096 rows with the default macros, and at `pltx_rec_commit`). After a power
-loss everything up to the last commit stays readable; `pltx finalize` removes the incomplete tail and adds the root
-index that makes remote reads cheap. Finalize before uploading: an unfinished file has no root index, so a remote
-reader walks the commit chain with one request per segment.
+The full example, memory options and build flags are in [`c/README.md`](c/README.md). The C writer is experimental
+until it has run on a real board.
 
-Measured with 8 int16 channels at 1 kHz (synthetic data):
+## What is in this repository
 
-| | Result |
+| Part | Language | What it does | Package |
+| --- | --- | --- | --- |
+| [`src/`](src) | Rust | Reader, writer, finalize, verify; local files, HTTP ranges and S3 | `pltx` (crates.io) |
+| `pltx` command | Rust | `info`, `read`, `overview`, `stats`, `export`, `verify`, `finalize`, `import`, `cut`, `merge` | `pltx` with `--features cli`, or `pltxfile` |
+| [`python/`](python) | Python | numpy arrays in and out, built on the Rust library | `pltxfile` (PyPI) |
+| [`c/`](c) | C99 | Writer for microcontrollers (experimental) | copy two files |
+| [`FORMAT.md`](FORMAT.md) | | The specification, revision 3 | |
+| [`conformance/`](conformance) | | Synthetic files and expected results for other implementations | |
+
+Commands that write a file never replace an existing one. Every command takes `--json` and then prints exactly one JSON
+object, so scripts and agents can rely on the output. Run `pltx --help` for the details.
+
+## When to use something else
+
+PLTX is built for time series of numbers and CAN frames. Other formats are better at other jobs:
+
+| If you need | Use |
 | --- | --- |
-| File size for one hour, slow signals with a few counts of noise (x86-64) | 40.9 MB |
-| File size for one hour, random 16-bit values (worst case, x86-64) | 68.3 MB |
-| RAM on an emulated Cortex-M4: writer state + deepest stack, write function included (CRC table is constant data in flash) | 8,248 + at most 480 bytes |
-| The same with `PLTX_SMALL` (64-byte CRC table instead of 1 KiB) | 8,248 + at most 432 bytes |
-| Writer code size, Cortex-M4 / ESP32-S3 (`-Os`) | 3.3 KB / 3.4 KB |
-| Reading 10 s of one channel from a local S3-compatible server after `pltx finalize` | 4 requests, 343 KB |
+| Video, point clouds, images or arbitrary messages (robotics logs) | [MCAP](https://mcap.dev) |
+| Exchange with automotive measurement and calibration tools | [ASAM MDF (MF4)](https://www.asam.net/standards/detail/mdf/) |
+| CAN error frames and remote frames | BLF, readable with [python-can](https://python-can.readthedocs.io) |
+| Tables for data warehouses and dataframes | [Apache Parquet](https://parquet.apache.org) (`pltx export` writes it) |
+| Live data queried all the time | A time series database |
 
-The emulated run (`make -C c sim`, QEMU `mps2-an386`) records 60 s, sends the file out of a serial port, and checks that
-the bytes match the same recording made on the host. The tests also produce identical files on 32-bit ARM and on a
-big-endian CPU. None of this replaces a run on a real board.
+## Specification
 
-The compiler must have a 64-bit `double` (most 32-bit microcontroller toolchains do; 8-bit AVR toolchains such as the
-one shipped with the Arduino IDE do not, and the build stops with an error). For very small RAM, define `PLTX_SMALL`
-(64-byte CRC table) and lower `PLTX_PAGE` and `PLTX_ROUNDS`: 2 channels with `PLTX_PAGE=32 PLTX_ROUNDS=4` take 664 bytes
-of writer state on x86-64.
+[FORMAT.md](FORMAT.md) describes revision 3 of the format, which is frozen: files written today will read the same
+way in the future. A file starts with `PLTX`, the revision and a compressed JSON catalog. Samples live in pages of up
+to 2,048 values with simple codecs (constant, raw, byte-plane [Zstandard](https://facebook.github.io/zstd/), delta
+times, bit-packed integers, CAN frames). Pages are grouped into segments, each ending in a commit. A finished file adds
+a root index and, optionally, a directory copy and overview levels. All numbers are little-endian.
 
-`make -C c test` builds the tests, a small-memory build and this example.
+Writing a reader in another language? Start with the [conformance files](conformance).
 
-## Where PLTX fits
+## For AI agents
 
-- **Embedded data loggers.** The C writer appends fixed blocks without `malloc` or a compression library. A recorder
-  that loses power leaves a file whose committed part stays readable.
-- **Test analysis with AI agents.** Agents list channels, read short windows and compute statistics through `--json`
-  without loading whole files.
-- **Field and fleet recordings in S3.** Readers fetch the catalog, the index and the pages they need with byte-range
-  requests instead of downloading the file.
-- **Long endurance tests.** Data is cut into segments with a root index, so in a finalized file a window in hour 40
-  costs the same as one in minute 1.
-- **Hardware test evidence.** Every block carries a CRC32, and `pltx verify` checks all of them.
-- **Signals and raw CAN in one file.** Numeric channels and CAN or CAN FD data frames share one time axis.
-
-Poor fits, and what to use instead:
-
-- Video, lidar and other large messages: MCAP.
-- Exchange between automotive measurement tools: MF4 (ASAM MDF).
-- CAN error frames and remote frames: BLF.
-- Live data queried all the time: a time series database.
-
-## The format in short
-
-A file starts with `PLTX`, the revision (3) and a compressed JSON catalog of channels. Samples are stored in pages of
-up to 2,048 samples, one page for times and one for values, each with its own codec (constant, raw, byte-plane
-Zstandard, delta times, bit-packed integers, CAN frames). Pages are grouped into segments; each segment has a
-directory and ends with a commit block, so a reader can stop at any commit. A finished file ends with a root index of
-all segments and, optionally, a directory copy and overview levels for fast plotting. All numbers are little-endian and
-every block has a CRC32.
-
-The full description is [FORMAT.md](FORMAT.md). The [conformance](conformance) folder has small synthetic files and
-the exact results a reader must return.
-
-## Plotune
-
-PLTX files open in [Plotune Bridge Web](https://bridge.plotune.net) and the Plotune desktop application. Documentation:
-https://www.plotune.net/docs
+[`AGENTS.md`](AGENTS.md) lists the rules an agent should follow when it reads recordings with `pltx`: start with
+`info --json`, read short windows, and never compute statistics from overview rows.
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Contributions need a DCO sign-off (`git commit -s`).
+Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for the checks to run. Commits need a
+[DCO](https://developercertificate.org/) sign-off (`git commit -s`), and test data must be synthetic.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+PLTX was started and is maintained by [Plotune](https://www.plotune.net). Your recordings stay readable without it:
+everything here works offline, on your own files and your own storage. PLTX files also open in
+[Plotune Bridge Web](https://bridge.plotune.net) and the Plotune desktop application.
