@@ -1,0 +1,36 @@
+# AGENTS.md
+
+Notes for AI agents that read PLTX files with this tool, and for agents that change this repository.
+
+## Reading recordings
+
+- Start with `pltx info FILE --json`: channels (name, unit, kind), the time span and whether the file is finalized.
+- Every command takes `--json`. Stdout then holds exactly one JSON object; warnings go to stderr. On failure the exit
+  code is non-zero and stdout holds `{"error": {"message": ...}}`. Exit code 2 means "repeat with the flag named in
+  `error.needs`".
+- FILE can be a path, an `http(s)://` URL (the server must support byte ranges) or `s3://bucket/key` (credentials from
+  the standard `AWS_*` environment variables; `AWS_ENDPOINT_URL` for R2, MinIO and other S3-compatible stores).
+- `--from` and `--to` are seconds from the start of the recording, or ISO 8601 dates when the recording clock is Unix
+  time. Both ends are inclusive. Returned times are the times stored in the file, not offsets.
+- `read --json` returns at most 2,000 samples. When `truncated` is true, `total` is the full count: narrow the window,
+  or write everything with `read -o out.csv` or `export`.
+- An unknown channel name fails and lists the closest names in `error.suggestions`.
+- `overview` (first, minimum, maximum and last per bin) is for display and for finding where something happens. Never
+  compute a mean, RMS or any other statistic from overview rows: they hold at most four samples per bin. Use
+  `stats`, or `read`/`export` and compute from the raw samples.
+- `overview` uses the stored overview index when one matches the request (`"source": "index"`), otherwise it reads raw
+  data (`"source": "scan"`). For a large remote file without a matching index it stops with exit code 2 and the
+  estimated size; add `--scan` only if reading that much is acceptable.
+- `verify` checks every checksum, pointer and time order. A file that fails it may still be partly readable.
+- `finalize` changes the file in place. Use it only on a local copy that no recorder is writing.
+
+## Changing this repository
+
+- Everything is in English. Commits need a DCO sign-off (`git commit -s`).
+- FORMAT.md describes revision 3, which is frozen. Do not change the meaning of any byte; stop and ask instead.
+- Readers must never panic or return wrong data on damaged input: return an error. `tests/read.rs` flips random bits
+  and truncates files to check this; keep those tests passing.
+- The crate's default features hold only the reader. Network, Parquet and the command sit behind the `cli` feature.
+- Network access exists only in `src/remote.rs`. Never print a URL's query string, a key or a signature.
+- Test data is synthetic, made by `tests/common/mod.rs`. Never commit a real recording.
+- Run the checks listed in CONTRIBUTING.md before proposing a change.

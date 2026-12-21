@@ -1,0 +1,31 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "pltxfile"
+version = "0.1.0"
+description = "Read PLTX recordings (signals and CAN) into numpy arrays, locally, over HTTP or from S3"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+dependencies = ["numpy>=1.21"]
+keywords = ["pltx", "can", "signals", "recording", "data-logger"]
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering",
+]
+
+[project.urls]
+Homepage = "https://github.com/plotune/pltx"
+Documentation = "https://github.com/plotune/pltx#readme"
+
+[project.scripts]
+pltx = "pltxfile._cli:main"
+
+[tool.maturin]
+python-source = "pysrc"
+module-name = "pltxfile._pltxfile"
+features = ["pyo3/extension-module"]

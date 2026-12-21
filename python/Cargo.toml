@@ -1,0 +1,15 @@
+[package]
+name = "pltxfile"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+
+[lib]
+name = "_pltxfile"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+pltx = { path = "..", features = ["cli"] }
+pyo3 = { version = "0.30", features = ["extension-module", "abi3-py39"] }

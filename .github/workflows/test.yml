@@ -1,0 +1,42 @@
+name: test
+
+# Pull requests only. Jobs run only once the repository is public, on standard GitHub-hosted runners.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --features cli -- -D warnings
+      - name: Rust tests (core only)
+        run: cargo test
+      - name: Rust tests (with the command)
+        run: cargo test --features cli
+      - name: C writer tests
+        run: make -C c test
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Python tests
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install maturin numpy pytest
+          (cd python && VIRTUAL_ENV=../.venv ../.venv/bin/maturin build -o ../dist)
+          .venv/bin/pip install dist/*.whl
+          .venv/bin/python -m pytest -q python/tests

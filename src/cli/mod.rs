@@ -1,0 +1,742 @@
+//! The `pltx` command.
+
+mod export;
+mod time;
+
+use crate::remote::open_any;
+use crate::{Kind, Options, Reader, Source};
+use clap::{Parser, Subcommand};
+use serde_json::{json, Value};
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::path::PathBuf;
+
+const LINKS: &str =
+    "Open in Bridge Web: https://bridge.plotune.net · Docs: https://www.plotune.net/docs";
+/// Most samples `read --json` returns.
+const JSON_LIMIT: usize = 2000;
+/// A remote overview scan larger than this needs --scan.
+const SCAN_LIMIT: u64 = 16 << 20;
+
+#[derive(Parser)]
+#[command(
+    name = "pltx",
+    version,
+    about = "Read, check and finalize PLTX recordings. Files can be paths, http(s):// URLs or s3://bucket/key."
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+    /// Print results as JSON on stdout.
+    #[arg(long, global = true)]
+    json: bool,
+    /// Leave out the links line of `info`.
+    #[arg(long, short, global = true)]
+    quiet: bool,
+    /// Print the number of requests and bytes used for a remote file on stderr.
+    #[arg(long, global = true)]
+    traffic: bool,
+}
+
+#[derive(clap::Args, Clone)]
+struct Window {
+    /// Start: seconds from the start of the recording, or an ISO 8601 date (inclusive).
+    #[arg(long, allow_hyphen_values = true)]
+    from: Option<String>,
+    /// End: seconds from the start of the recording, or an ISO 8601 date (inclusive).
+    #[arg(long, allow_hyphen_values = true)]
+    to: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Channels, units, time span and structure.
+    Info {
+        file: String,
+        /// Also count the samples of every channel.
+        #[arg(long)]
+        counts: bool,
+    },
+    /// Raw samples of one channel, as CSV (no limit) or JSON (at most 2,000 samples).
+    Read {
+        file: String,
+        #[arg(short, long)]
+        channel: String,
+        #[command(flatten)]
+        window: Window,
+        /// Write CSV to this file instead of stdout.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// First, minimum, maximum and last value per time bin. For display and search only: compute means from raw data.
+    Overview {
+        file: String,
+        #[arg(short, long)]
+        channel: String,
+        #[arg(long, default_value_t = 1024)]
+        bins: usize,
+        #[command(flatten)]
+        window: Window,
+        /// Allow reading the raw data of a large remote file when it has no matching overview index.
+        #[arg(long)]
+        scan: bool,
+    },
+    /// Count, minimum, maximum and mean of numeric channels, from raw samples.
+    Stats {
+        file: String,
+        #[arg(short, long, required = true)]
+        channel: Vec<String>,
+        #[command(flatten)]
+        window: Window,
+    },
+    /// Write channels to CSV or Parquet.
+    Export {
+        file: String,
+        #[arg(short, long)]
+        channel: Vec<String>,
+        /// Export every numeric channel.
+        #[arg(long, conflicts_with = "channel")]
+        all: bool,
+        /// csv or parquet. Default: taken from the output file name.
+        #[arg(long)]
+        format: Option<String>,
+        #[command(flatten)]
+        window: Window,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Check every checksum, pointer and time order. Exit code 1 when the file has problems.
+    Verify { file: String },
+    /// Drop an incomplete tail and add the root index. Local files only; never on a file still being written.
+    Finalize {
+        file: PathBuf,
+        /// Report what would change without writing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+/// An error with optional extra JSON fields.
+struct Fail(String, Value, i32);
+
+impl From<io::Error> for Fail {
+    fn from(e: io::Error) -> Self {
+        Fail(e.to_string(), Value::Null, 1)
+    }
+}
+
+type Res<T> = Result<T, Fail>;
+
+fn fail<T>(msg: impl Into<String>) -> Res<T> {
+    Err(Fail(msg.into(), Value::Null, 1))
+}
+
+struct Ctx {
+    json: bool,
+    quiet: bool,
+}
+
+/// Run the command with these arguments (the first is the program name). Returns the exit code.
+pub fn run(args: Vec<OsString>) -> i32 {
+    let cli = match Cli::try_parse_from(args) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = e.print();
+            return if e.use_stderr() { 2 } else { 0 };
+        }
+    };
+    let ctx = Ctx {
+        json: cli.json,
+        quiet: cli.quiet,
+    };
+    let traffic = std::cell::Cell::new(None);
+    let result = dispatch(&cli.cmd, &ctx, &traffic);
+    if cli.traffic {
+        if let Some(t) = traffic.get() {
+            let t: crate::Traffic = t;
+            eprintln!("traffic: {} requests, {} bytes", t.requests, t.bytes);
+        }
+    }
+    match result {
+        Ok(code) => code,
+        Err(Fail(msg, extra, code)) => {
+            if ctx.json {
+                let mut e = json!({ "message": msg });
+                if let Value::Object(m) = extra {
+                    e.as_object_mut().unwrap().extend(m);
+                }
+                let _ = writeln!(io::stdout(), "{}", json!({ "error": e }));
+            }
+            eprintln!("error: {msg}");
+            code
+        }
+    }
+}
+
+fn open(file: &str) -> Res<Reader<Box<dyn Source>>> {
+    let src = open_any(file)?;
+    let warn = |m: &str| eprintln!("warning: {m}");
+    Ok(Reader::open_with(
+        src,
+        &Options {
+            warn: &warn,
+            ..Default::default()
+        },
+    )?)
+}
+
+fn dispatch(cmd: &Cmd, ctx: &Ctx, traffic: &std::cell::Cell<Option<crate::Traffic>>) -> Res<i32> {
+    if let Cmd::Finalize { file, dry_run } = cmd {
+        return finalize(ctx, file, *dry_run);
+    }
+    if let Cmd::Verify { file } = cmd {
+        let src = open_any(file)?;
+        let src: &dyn Source = &src;
+        let rep = crate::verify(Shared(src));
+        traffic.set(src.traffic());
+        return verify(ctx, &rep);
+    }
+    let file = match cmd {
+        Cmd::Info { file, .. }
+        | Cmd::Read { file, .. }
+        | Cmd::Overview { file, .. }
+        | Cmd::Stats { file, .. }
+        | Cmd::Export { file, .. } => file,
+        _ => unreachable!(),
+    };
+    let r = open(file)?;
+    let out = match cmd {
+        Cmd::Info { counts, .. } => info(ctx, &r, file, *counts),
+        Cmd::Read {
+            channel,
+            window,
+            output,
+            ..
+        } => read(ctx, &r, channel, window, output.as_ref()),
+        Cmd::Overview {
+            channel,
+            bins,
+            window,
+            scan,
+            ..
+        } => overview(ctx, &r, channel, *bins, window, *scan),
+        Cmd::Stats {
+            channel, window, ..
+        } => stats(ctx, &r, channel, window),
+        Cmd::Export {
+            channel,
+            all,
+            format,
+            window,
+            output,
+            ..
+        } => export::export(ctx, &r, channel, *all, format.as_deref(), window, output),
+        _ => unreachable!(),
+    };
+    traffic.set(r.traffic());
+    out
+}
+
+/// A borrowed source, so traffic can be read after `verify` consumed its reader.
+struct Shared<'a>(&'a dyn Source);
+impl Source for Shared<'_> {
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+    fn read_at(&self, at: u64, n: usize) -> io::Result<Vec<u8>> {
+        self.0.read_at(at, n)
+    }
+    fn is_remote(&self) -> bool {
+        self.0.is_remote()
+    }
+}
+
+fn emit(v: &Value) -> Res<i32> {
+    writeln!(io::stdout(), "{v}").map_err(|e| Fail(e.to_string(), Value::Null, 1))?;
+    Ok(0)
+}
+
+fn num(x: f64) -> Value {
+    if x.is_finite() {
+        json!(x)
+    } else {
+        Value::Null
+    }
+}
+
+/// Find a channel by exact name, then case-insensitively, else fail with the closest names.
+fn channel<S: Source>(r: &Reader<S>, name: &str) -> Res<usize> {
+    if let Some(i) = r.find(name) {
+        return Ok(i);
+    }
+    let lower = name.to_lowercase();
+    let same: Vec<usize> = (0..r.channels().len())
+        .filter(|&i| r.channels()[i].name.to_lowercase() == lower)
+        .collect();
+    if same.len() == 1 {
+        return Ok(same[0]);
+    }
+    let mut scored: Vec<(usize, &str)> = r
+        .channels()
+        .iter()
+        .map(|c| {
+            let l = c.name.to_lowercase();
+            let d = if l.contains(&lower) || lower.contains(&l) {
+                0
+            } else {
+                1 + distance(&l, &lower)
+            };
+            (d, c.name.as_str())
+        })
+        .collect();
+    scored.sort();
+    let near: Vec<&str> = scored.iter().take(5).map(|x| x.1).collect();
+    let msg = if near.is_empty() {
+        format!("no channel named {name:?}; the file has no channels")
+    } else {
+        format!("no channel named {name:?}; closest: {}", near.join(", "))
+    };
+    Err(Fail(msg, json!({ "suggestions": near }), 1))
+}
+
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cur = row[j + 1];
+            row[j + 1] = (prev + (ca != *cb) as usize).min(row[j] + 1).min(cur + 1);
+            prev = cur;
+        }
+    }
+    row[b.len()]
+}
+
+/// The absolute window of a request, clamped to nothing: an empty file gives (0, -1).
+fn window<S: Source>(r: &Reader<S>, w: &Window) -> Res<(f64, f64)> {
+    let Some((lo, hi)) = r.span() else {
+        return Ok((0.0, -1.0));
+    };
+    let unix = time::looks_unix(lo);
+    let a = match &w.from {
+        Some(s) => {
+            time::parse(s, lo, unix).map_err(|e| Fail(format!("--from: {e}"), Value::Null, 1))?
+        }
+        None => lo,
+    };
+    let b = match &w.to {
+        Some(s) => {
+            time::parse(s, lo, unix).map_err(|e| Fail(format!("--to: {e}"), Value::Null, 1))?
+        }
+        None => hi,
+    };
+    if a > b {
+        return fail("--from is after --to");
+    }
+    Ok((a.max(r.floor()), b))
+}
+
+fn info<S: Source>(ctx: &Ctx, r: &Reader<S>, file: &str, counts: bool) -> Res<i32> {
+    let span = r.span();
+    let levels = r.overview_levels()?;
+    let samples: Vec<Option<u64>> = (0..r.channels().len())
+        .map(|i| match (counts, span) {
+            (true, Some((a, b))) => r.count(i, a, b).map(Some),
+            (true, None) => Ok(Some(0)),
+            _ => Ok(None),
+        })
+        .collect::<io::Result<_>>()?;
+    let shown = if file.contains("://") {
+        crate::remote::display_url(file)
+    } else {
+        file.to_owned()
+    };
+    if ctx.json {
+        let channels: Vec<Value> = r
+            .channels()
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let mut o = json!({
+                    "id": i, "name": c.name, "kind": if c.kind == Kind::Can { "can" } else { "numeric" },
+                    "unit": c.unit, "description": c.description, "source": c.source,
+                });
+                if !c.labels.is_empty() {
+                    o["enum"] = json!(c.labels.iter().map(|(v, s)| json!([num(*v), s])).collect::<Vec<_>>());
+                }
+                if let Some(n) = samples[i] {
+                    o["samples"] = json!(n);
+                }
+                o
+            })
+            .collect();
+        return emit(&json!({
+            "file": shown,
+            "size": r.source().len(),
+            "revision": 3,
+            "finalized": r.is_finalized(),
+            "ignored_tail_bytes": r.ignored_tail(),
+            "start": span.map(|s| num(s.0)),
+            "end": span.map(|s| num(s.1)),
+            "duration": span.map(|s| num(s.1 - s.0)),
+            "start_iso": span.filter(|s| time::looks_unix(s.0)).map(|s| time::iso(s.0)),
+            "created": r.created(),
+            "segments": r.segments().len(),
+            "directory_copy": r.has_directory_copy(),
+            "overview_levels": levels.iter().map(|l| json!({"channel": l.channel, "bins": l.bins})).collect::<Vec<_>>(),
+            "channels": channels,
+        }));
+    }
+    let mut o = String::new();
+    let n = r.source().len();
+    let size = if n >= 1_000_000 {
+        format!("{:.1} MB", n as f64 / 1e6)
+    } else {
+        format!("{n} bytes")
+    };
+    o += &format!("file      {shown} ({size})\n");
+    let mut state = vec![if r.is_finalized() {
+        "finalized"
+    } else {
+        "not finalized"
+    }
+    .to_string()];
+    if r.has_directory_copy() {
+        state.push("directory copy".into());
+    }
+    if !levels.is_empty() {
+        state.push(format!("{} overview levels", levels.len()));
+    }
+    if r.ignored_tail() > 0 {
+        state.push(format!(
+            "{} bytes of incomplete tail ignored",
+            r.ignored_tail()
+        ));
+    }
+    o += &format!("revision  3, {}\n", state.join(", "));
+    match span {
+        Some((a, b)) => {
+            let at = |x: f64| {
+                if time::looks_unix(a) {
+                    format!("{x} ({})", time::iso(x))
+                } else {
+                    format!("{x}")
+                }
+            };
+            o += &format!(
+                "start     {}\nend       {}\nduration  {:.3} s\n",
+                at(a),
+                at(b),
+                b - a
+            );
+        }
+        None => o += "span      no data yet\n",
+    }
+    o += &format!(
+        "segments  {}\nchannels  {}\n",
+        r.segments().len(),
+        r.channels().len()
+    );
+    let mut rows = vec![vec![
+        "id".to_string(),
+        "name".into(),
+        "kind".into(),
+        "unit".into(),
+    ]];
+    if counts {
+        rows[0].push("samples".into());
+    }
+    rows[0].push("description".into());
+    for (i, c) in r.channels().iter().enumerate() {
+        let mut row = vec![
+            i.to_string(),
+            c.name.clone(),
+            if c.kind == Kind::Can {
+                "can"
+            } else {
+                "numeric"
+            }
+            .into(),
+            c.unit.clone().unwrap_or_default(),
+        ];
+        if let Some(n) = samples[i] {
+            row.push(n.to_string());
+        }
+        row.push(c.description.clone().unwrap_or_default());
+        rows.push(row);
+    }
+    o += &table(&rows, "  ");
+    if !ctx.quiet {
+        o += LINKS;
+        o += "\n";
+    }
+    print!("{o}");
+    Ok(0)
+}
+
+fn table(rows: &[Vec<String>], indent: &str) -> String {
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let widths: Vec<usize> = (0..cols)
+        .map(|c| {
+            rows.iter()
+                .map(|r| r.get(c).map_or(0, |s| s.chars().count()))
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let mut o = String::new();
+    for r in rows {
+        let cells: Vec<String> = r
+            .iter()
+            .enumerate()
+            .map(|(i, s)| format!("{s:<w$}", w = widths[i]))
+            .collect();
+        o += indent;
+        o += cells.join("  ").trim_end();
+        o += "\n";
+    }
+    o
+}
+
+pub(crate) fn hexs(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn read<S: Source>(
+    ctx: &Ctx,
+    r: &Reader<S>,
+    name: &str,
+    w: &Window,
+    output: Option<&PathBuf>,
+) -> Res<i32> {
+    let id = channel(r, name)?;
+    let (a, b) = window(r, w)?;
+    let c = &r.channels()[id];
+    let can = c.kind == Kind::Can;
+    if let Some(path) = output {
+        let rows = export::write_csv(r, &[id], a, b, path)?;
+        if ctx.json {
+            return emit(&json!({"channel": c.name, "output": path, "rows": rows}));
+        }
+        eprintln!("wrote {rows} rows to {}", path.display());
+        return Ok(0);
+    }
+    if !ctx.json {
+        let out = io::stdout();
+        let mut out = io::BufWriter::new(out.lock());
+        export::csv_stream(r, &[id], a, b, &mut out)?;
+        out.flush()
+            .map_err(|e| Fail(e.to_string(), Value::Null, 1))?;
+        return Ok(0);
+    }
+    let mut samples = vec![];
+    let mut more = false;
+    if a <= b {
+        r.pages(id, a, b, |p| {
+            for (k, t) in p.times.iter().enumerate() {
+                if samples.len() == JSON_LIMIT {
+                    more = true;
+                    return Ok(false);
+                }
+                samples.push(if can {
+                    let f = crate::CanFrame::from_record(&p.values[k * 72..(k + 1) * 72]);
+                    json!({"t": t, "id": f.id, "bus": f.bus, "flags": f.flags, "data": hexs(&f.data)})
+                } else {
+                    let v = f64::from_le_bytes(p.values[k * 8..k * 8 + 8].try_into().unwrap());
+                    json!([t, num(v)])
+                });
+            }
+            Ok(true)
+        })?;
+    }
+    let total = if more {
+        r.count(id, a, b)?
+    } else {
+        samples.len() as u64
+    };
+    emit(&json!({
+        "channel": c.name,
+        "kind": if can { "can" } else { "numeric" },
+        "unit": c.unit,
+        "from": num(a),
+        "to": num(b),
+        "count": samples.len(),
+        "total": total,
+        "truncated": more,
+        "samples": samples,
+    }))
+}
+
+fn overview<S: Source>(
+    ctx: &Ctx,
+    r: &Reader<S>,
+    name: &str,
+    bins: usize,
+    w: &Window,
+    scan: bool,
+) -> Res<i32> {
+    let id = channel(r, name)?;
+    let (a, b) = window(r, w)?;
+    if r.channels()[id].kind != Kind::Numeric {
+        return fail("overview needs a numeric channel");
+    }
+    let mut ov = crate::overview(r, id, a, b, bins, false)?;
+    if ov.is_none() {
+        if r.source().is_remote() && !scan {
+            let bytes = r.page_bytes(id, a, b)?;
+            if bytes > SCAN_LIMIT {
+                return Err(Fail(
+                    format!(
+                        "the file has no matching overview index; building one means reading about {:.1} MB of raw data. Pass --scan to do it",
+                        bytes as f64 / 1e6
+                    ),
+                    json!({ "estimated_bytes": bytes, "needs": "--scan" }),
+                    2,
+                ));
+            }
+        }
+        ov = crate::overview(r, id, a, b, bins, true)?;
+    }
+    let ov = ov.expect("scan always answers");
+    let source = match ov.source {
+        crate::OverviewSource::Index => "index",
+        crate::OverviewSource::Scan => "scan",
+    };
+    if ctx.json {
+        return emit(&json!({
+            "channel": r.channels()[id].name,
+            "source": source,
+            "from": num(a), "to": num(b), "bins": bins,
+            "rows": ov.bins.iter().map(|x| json!([num(x.start), num(x.end), num(x.first), num(x.min), num(x.max), num(x.last)])).collect::<Vec<_>>(),
+            "columns": ["start", "end", "first", "min", "max", "last"],
+        }));
+    }
+    eprintln!("source: {source}");
+    let mut o = String::from("start,end,first,min,max,last\n");
+    for x in &ov.bins {
+        o += &format!(
+            "{},{},{},{},{},{}\n",
+            x.start, x.end, x.first, x.min, x.max, x.last
+        );
+    }
+    print!("{o}");
+    Ok(0)
+}
+
+fn stats<S: Source>(ctx: &Ctx, r: &Reader<S>, names: &[String], w: &Window) -> Res<i32> {
+    let (a, b) = window(r, w)?;
+    let mut list = vec![];
+    for n in names {
+        let id = channel(r, n)?;
+        if r.channels()[id].kind != Kind::Numeric {
+            return fail(format!(
+                "{n:?} is a CAN channel; statistics need numeric channels"
+            ));
+        }
+        let s = if a <= b {
+            crate::stats(r, id, a, b)?
+        } else {
+            crate::Stats {
+                count: 0,
+                non_finite: 0,
+                min: None,
+                max: None,
+                mean: None,
+            }
+        };
+        list.push((
+            r.channels()[id].name.clone(),
+            r.channels()[id].unit.clone(),
+            s,
+        ));
+    }
+    if ctx.json {
+        return emit(&json!({
+            "from": num(a), "to": num(b),
+            "channels": list.iter().map(|(n, u, s)| json!({
+                "name": n, "unit": u, "count": s.count, "non_finite": s.non_finite,
+                "min": s.min.map(num), "max": s.max.map(num), "mean": s.mean.map(num),
+            })).collect::<Vec<_>>(),
+        }));
+    }
+    let f = |x: Option<f64>| x.map_or("-".to_string(), |v| format!("{v}"));
+    let mut rows = vec![vec![
+        "name".to_string(),
+        "unit".into(),
+        "count".into(),
+        "min".into(),
+        "max".into(),
+        "mean".into(),
+    ]];
+    for (n, u, s) in &list {
+        rows.push(vec![
+            n.clone(),
+            u.clone().unwrap_or_default(),
+            s.count.to_string(),
+            f(s.min),
+            f(s.max),
+            f(s.mean),
+        ]);
+    }
+    print!("{}", table(&rows, ""));
+    Ok(0)
+}
+
+fn verify(ctx: &Ctx, rep: &crate::Report) -> Res<i32> {
+    let code = if rep.ok() { 0 } else { 1 };
+    if ctx.json {
+        emit(&json!({
+            "ok": rep.ok(), "problems": rep.problems, "notes": rep.notes, "finalized": rep.finalized,
+            "segments": rep.segments, "pages": rep.pages, "samples": rep.samples, "overview_levels": rep.overview_levels,
+        }))?;
+        return Ok(code);
+    }
+    for n in &rep.notes {
+        eprintln!("note: {n}");
+    }
+    if rep.ok() {
+        println!(
+            "ok: {} segments, {} pages, {} samples checked",
+            rep.segments, rep.pages, rep.samples
+        );
+    } else {
+        for p in &rep.problems {
+            println!("problem: {p}");
+        }
+        println!("{} problems", rep.problems.len());
+    }
+    Ok(code)
+}
+
+fn finalize(ctx: &Ctx, file: &std::path::Path, dry: bool) -> Res<i32> {
+    if file.to_string_lossy().contains("://") {
+        return fail("finalize works on local files only; download the file first");
+    }
+    let f = crate::finalize(file, dry)?;
+    if ctx.json {
+        return emit(&json!({
+            "already_finalized": f.already, "dry_run": dry, "dropped_bytes": f.dropped,
+            "segments": f.segments, "directory_copy": f.directory_copy, "size": f.size,
+        }));
+    }
+    if f.already {
+        println!("already finalized; nothing changed");
+    } else {
+        let verb = if dry { "would drop" } else { "dropped" };
+        println!(
+            "{} {} bytes of incomplete tail, indexed {} segments{}; size {} bytes",
+            verb,
+            f.dropped,
+            f.segments,
+            if f.directory_copy {
+                " with a directory copy"
+            } else {
+                ""
+            },
+            f.size
+        );
+    }
+    Ok(0)
+}

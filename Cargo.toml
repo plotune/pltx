@@ -1,0 +1,51 @@
+[package]
+name = "pltx"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "Apache-2.0"
+description = "Reader and command-line tool for PLTX, an open, seekable recording format for signals and CAN"
+repository = "https://github.com/plotune/pltx"
+readme = "README.md"
+keywords = ["pltx", "can", "signals", "recording", "data-logger"]
+categories = ["parser-implementations", "command-line-utilities", "encoding"]
+include = ["src/**", "Cargo.toml", "README.md", "FORMAT.md", "LICENSE", "NOTICE"]
+
+[workspace]
+members = ["python"]
+
+[features]
+default = []
+# HTTP range and S3 sources.
+remote = ["dep:ureq", "dep:rustls", "dep:hmac", "dep:sha2"]
+# Parquet export.
+parquet = ["dep:parquet"]
+# The `pltx` command. Includes remote sources and Parquet export.
+cli = ["remote", "parquet", "dep:clap"]
+
+[dependencies]
+crc32fast = "1"
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
+serde_json = "1"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "platform-verifier"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+hmac = { version = "0.12", optional = true }
+sha2 = { version = "0.10", optional = true }
+parquet = { version = "60", default-features = false, features = ["snap"], optional = true }
+clap = { version = "4", features = ["derive"], optional = true }
+
+[[bin]]
+name = "pltx"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+type_complexity = "allow"
+len_without_is_empty = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
