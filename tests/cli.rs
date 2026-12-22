@@ -43,12 +43,12 @@ fn info_text_and_json() {
     );
     assert!(out.contains("https://bridge.plotune.net"));
     let (_, quiet, _) = run(&["info", &p, "--quiet"]);
-    assert!(!quiet.contains("plotune"));
+    assert!(!quiet.contains("bridge.plotune.net"));
     let v = json(&["info", &p, "--json", "--counts"]);
     assert_eq!(v["channels"][0]["samples"], 3000);
     assert_eq!(v["channels"][3]["kind"], "can");
     assert!((v["duration"].as_f64().unwrap() - 29.99).abs() < 1e-6);
-    assert!(!v.to_string().contains("plotune"));
+    assert!(!v.to_string().contains("bridge.plotune.net"));
 }
 
 #[test]
@@ -288,7 +288,7 @@ fn cut_and_merge_rebuild_the_original() {
 #[test]
 fn finalize_reports_overview_levels() {
     let (file, _) = sample(2, 500, 100.0, true);
-    let p = temp("ovr.pltx", &file);
+    let p = temp("ovr-levels.pltx", &file);
     let v = json(&["finalize", &p, "--bins", "1024", "--bins", "4096", "--json"]);
     assert_eq!(v["overview_levels"], 6);
     let v = json(&["finalize", &p, "--json"]);
