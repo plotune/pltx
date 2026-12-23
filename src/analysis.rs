@@ -16,12 +16,23 @@ pub struct Stats {
 }
 
 pub fn stats<S: Source>(r: &Reader<S>, id: usize, a: f64, b: f64) -> io::Result<Stats> {
+    Ok(stats_std(r, id, a, b)?.0)
+}
+
+/// `stats`, and the standard deviation of the finite samples: 0 without any, not finite when it overflows.
+pub(crate) fn stats_std<S: Source>(
+    r: &Reader<S>,
+    id: usize,
+    a: f64,
+    b: f64,
+) -> io::Result<(Stats, f64)> {
     ensure(
         r.channels().get(id).map(|c| c.kind) == Some(Kind::Numeric),
         "statistics need a numeric channel",
     )?;
     let (mut n, mut bad, mut sum, mut c, mut run) = (0u64, 0u64, 0f64, 0f64, 0f64);
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut squares = 0f64;
     r.pages(id, a, b, |p| {
         for v in floats(&p.values) {
             if !v.is_finite() {
@@ -40,12 +51,14 @@ pub fn stats<S: Source>(r: &Reader<S>, id: usize, a: f64, b: f64) -> io::Result<
                 (v - t) + sum
             };
             sum = t;
-            run += (v - run) / n as f64;
+            let d = v - run;
+            run += d / n as f64;
+            squares += d * (v - run);
         }
         Ok(true)
     })?;
     let some = |x: f64| (n > 0).then_some(x);
-    Ok(Stats {
+    let stats = Stats {
         count: n + bad,
         non_finite: bad,
         min: some(lo),
@@ -55,7 +68,8 @@ pub fn stats<S: Source>(r: &Reader<S>, id: usize, a: f64, b: f64) -> io::Result<
         } else {
             run
         }),
-    })
+    };
+    Ok((stats, (squares / n.max(1) as f64).sqrt()))
 }
 
 /// One bin of an overview: the first, smallest, largest and last finite value whose time falls in [start, end).

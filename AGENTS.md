@@ -24,6 +24,21 @@ Notes for AI agents that read PLTX files with this tool, and for agents that cha
 - `stats` without `-c` summarises every numeric channel. `compare A B` gives the same numbers for two files side by
   side, matched by channel name, with `mean_diff` (B minus A) and the names found in only one file (`only_a`,
   `only_b`). `--from` and `--to` count from each file's own start.
+- Use `compare A B --changed` when a recording has many channels: it keeps those that changed by 10% or more, largest
+  change first, and counts the rest in `hidden`. `--changed=2` sets another limit (with `=`), `--changed=0` shows
+  every difference in the numbers except a count that only follows the length.
+- `changed` names what changed most and `change_percent` by how much: `mean`, `min`, `max` or `spread` in percent of
+  the larger standard deviation (it can pass 100), `samples` in finite samples per second, `value` for a constant
+  channel (100, or relative to the level for single samples), `non-finite` (100) when only one file has such values,
+  and `no data` (`change_percent` is null) when only one file has values. `unit_b` is there whenever the units differ;
+  `changed` is `unit` when nothing else changed. The percentage says how unusual a change is for that channel, not how
+  serious: one odd sample on a quiet channel ranks high.
+- `compare` misses what keeps these numbers (another frequency, a shift in time) and hides a shift that is small
+  against the signal's own swing, such as 30 rpm on a sweep from 0 to 3000 rpm: pick a steady part with `--from` and
+  `--to`, or a lower limit. What independent noise explains is already taken off, but slow drift, cycles longer than
+  the recording, rare bursts and counters can show without a fault; compare windows of equal length.
+- Tables and all `compare` output round to 6 significant digits and at least two decimals; whole numbers stay exact.
+  `stats --json` gives full precision.
 - `info` shows the recording's `meta` (free-form strings such as test setup, software version or result; FORMAT.md)
   and marks text channels (`"text": true`, such as notes: one Unicode scalar value per sample, 0 ends a text). `stats`
   and `compare` leave text channels out unless named; CAN channels have no statistics.

@@ -54,7 +54,8 @@ To build from source: `cargo build --release --features cli`, or `maturin build`
 pltx info run.pltx                                   # channels, units, time span
 pltx read run.pltx -c speed --from 10 --to 20        # CSV on stdout
 pltx stats run.pltx                                  # count, min, max, mean of every numeric signal
-pltx compare run-1.pltx run-2.pltx                   # two runs side by side, with the change in the mean
+pltx compare run-1.pltx run-2.pltx                   # two runs side by side, with the change of every signal
+pltx compare run-1.pltx run-2.pltx --changed         # only signals that changed, largest change first
 pltx notes add run.pltx --at 42 "valve open" -o n.pltx  # notes; also list, edit, remove, --in-place
 pltx import data.csv -o data.pltx                    # from CSV; "speed [km/h]" headers give units
 pltx export run.pltx --all -o run.parquet            # to CSV or Parquet
@@ -127,7 +128,7 @@ ESP32-S3 board, with output byte-identical to the same recording made on a PC.
 | [`FORMAT.md`](FORMAT.md) | | The specification, revision 3 | |
 | [`conformance/`](conformance) | | Synthetic files and expected results for other implementations | |
 
-Commands that write a file never replace an existing one. With `--json`, every command (other than `--help` and
+Commands that write a new file never replace an existing one. With `--json`, every command (other than `--help` and
 `--version`) prints exactly one JSON object, errors included, so scripts and agents can rely on the output. Run
 `pltx --help` for the details.
 
