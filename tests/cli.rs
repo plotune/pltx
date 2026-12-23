@@ -498,6 +498,200 @@ fn compare_puts_two_runs_side_by_side() {
     assert_ne!(run(&["compare", &a, &b, "-c", "nothing"]).0, 0);
 }
 
+/// One file with 100 samples per second for `secs` seconds; each channel is a name, a unit and a function of the
+/// sample number.
+type Signal<'a> = (&'a str, &'a str, &'a dyn Fn(usize) -> f64);
+fn signals(secs: usize, list: &[Signal]) -> Vec<u8> {
+    use pltx::{numeric_channel, Writer, WriterOptions};
+    let cat: Vec<Value> = list
+        .iter()
+        .map(|(n, u, _)| numeric_channel(n, Some(u)))
+        .collect();
+    let mut w = Writer::new(vec![], &cat, &WriterOptions::default()).unwrap();
+    let t: Vec<f64> = (0..secs * 100).map(|i| i as f64 / 100.0).collect();
+    for (id, (_, _, f)) in list.iter().enumerate() {
+        let v: Vec<f64> = (0..t.len()).map(f).collect();
+        // NaN with a negative sign stands for a sample that was never written.
+        let keep: Vec<usize> = (0..t.len())
+            .filter(|&i| !(v[i].is_nan() && v[i].is_sign_negative()))
+            .collect();
+        let (t, v): (Vec<f64>, Vec<f64>) = keep.iter().map(|&i| (t[i], v[i])).unzip();
+        w.push_many(id, &t, &v).unwrap();
+    }
+    w.finish().unwrap()
+}
+
+#[test]
+fn compare_changed_keeps_what_changed_largest_first() {
+    let wave = |i: usize| 10.0 + (i % 100) as f64 / 100.0;
+    let missing = -f64::NAN.abs();
+    let a = temp(
+        "chg-a.pltx",
+        &signals(
+            10,
+            &[
+                ("same", "V", &wave),
+                ("small", "V", &wave),
+                ("dip", "V", &wave),
+                ("spike", "A", &|i| if i == 0 { 1000.0 } else { 10.0 }),
+                ("around_zero", "g", &|i| [-1.0, 1.0002][i % 2]),
+                ("nan", "V", &wave),
+                ("lost", "V", &wave),
+                ("unit", "bar", &wave),
+                ("dead", "V", &|_| f64::NAN.abs()),
+                ("dies", "V", &wave),
+            ],
+        ),
+    );
+    let b = temp(
+        "chg-b.pltx",
+        &signals(
+            20,
+            &[
+                ("same", "V", &wave),
+                ("small", "V", &|i| wave(i) + 0.02),
+                ("dip", "V", &|i| if i == 500 { 1.0 } else { wave(i) }),
+                ("spike", "A", &|i| if i == 0 { 1000.0 } else { 12.0 }),
+                ("around_zero", "g", &|i| [-1.0002, 1.0][i % 2]),
+                ("nan", "V", &|i| {
+                    if i < 400 {
+                        f64::NAN.abs()
+                    } else {
+                        wave(i)
+                    }
+                }),
+                ("lost", "V", &|i| if i < 200 { missing } else { wave(i) }),
+                ("unit", "Pa", &wave),
+                ("dead", "V", &|_| f64::NAN.abs()),
+                ("dies", "V", &|_| f64::NAN.abs()),
+            ],
+        ),
+    );
+    let names = |v: &Value| -> Vec<String> {
+        let list = v["channels"].as_array().unwrap();
+        list.iter()
+            .map(|c| c["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let v = json(&["compare", &a, &b, "--changed", "--json"]);
+    // The longer second file is no change by itself; a new unit always shows.
+    let what = |v: &Value| -> Vec<String> {
+        let list = v["channels"].as_array().unwrap();
+        let part = |c: &Value| format!("{}: {}", c["name"], c["changed"]).replace('"', "");
+        list.iter().map(part).collect()
+    };
+    assert_eq!(
+        what(&v),
+        [
+            "dies: no data",
+            "dip: min",
+            "nan: non-finite",
+            "spike: spread",
+            "unit: unit"
+        ],
+        "{v}"
+    );
+    assert_eq!(
+        (&v["hidden"], &v["without_samples"]),
+        (&Value::from(5), &Value::from(0))
+    );
+    assert!(v["channels"][0]["change_percent"].is_null());
+    assert_eq!(v["channels"][4]["unit_b"], "Pa");
+    // A lower limit finds the smaller changes, and 0 every difference in the numbers.
+    let v = json(&["compare", &a, &b, "--changed=0", "--json"]);
+    for n in ["small", "around_zero", "lost"] {
+        assert!(names(&v).contains(&n.into()), "{n}: {v}");
+    }
+    assert_eq!(v["hidden"], 2, "{v}");
+    // The limit can pass 100, as the percentage does.
+    let v = json(&["compare", &a, &b, "--changed=200", "--json"]);
+    assert_eq!(names(&v), ["dies", "dip", "unit"]);
+    // Without the option every channel is there, in file order.
+    let v = json(&["compare", &a, &b, "--json"]);
+    assert_eq!((names(&v).len(), &names(&v)[0][..]), (10, "same"));
+    assert!(v.get("hidden").is_none());
+    // A window past the end of both files compares nothing, and says so.
+    let late = ["compare", &a, &b, "--changed", "--from", "50", "--to", "60"];
+    let v = json(&[&late[..], &["--json"]].concat());
+    assert_eq!(
+        (&v["hidden"], &v["without_samples"]),
+        (&Value::from(0), &Value::from(10))
+    );
+    let (_, out, _) = run(&late);
+    assert!(
+        out.contains("without samples in this window, in both files: 10"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("not shown") && !out.contains("in common"),
+        "{out}"
+    );
+    // Seconds covered count per window: the second half of the shorter file is not a loss of samples.
+    let v = json(&[
+        "compare", &a, &b, "-c", "same", "--from", "5", "--to", "12", "--json",
+    ]);
+    assert_eq!(v["channels"][0]["change_percent"], 0.0, "{v}");
+
+    let (code, out, _) = run(&["compare", &a, &b, "--changed"]);
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("not shown: 5 channels that changed by less than 10%"),
+        "{out}"
+    );
+    assert!(
+        out.contains("(400 non-finite)") && out.contains("  no data\n"),
+        "{out}"
+    );
+    let (code, out, _) = run(&["compare", &a, &a, "--changed", "-c", "same"]);
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("not shown: 1 channel that") && !out.contains("in common"),
+        "{out}"
+    );
+    for bad in [
+        "--changed=x",
+        "--changed=-1",
+        "--changed=inf",
+        "--changed=nan",
+    ] {
+        assert_eq!(run(&["compare", &a, &b, bad]).0, 2, "{bad}");
+    }
+}
+
+#[test]
+fn tables_and_compare_round_to_six_digits() {
+    let p = temp(
+        "round.pltx",
+        &signals(
+            1,
+            &[
+                ("third", "V", &|i| 1.0 / 3.0 + (i % 2) as f64),
+                ("counter", "", &|i| 12_345_678.0 + i as f64),
+                ("tiny", "V", &|_| 1.234_567_89e-9),
+                ("huge", "V", &|_| 1.5e300),
+                ("baro", "Pa", &|_| 101_325.432_1),
+            ],
+        ),
+    );
+    let v = json(&["compare", &p, &p, "--json"]);
+    let mean = |k: usize| v["channels"][k]["a"]["mean"].as_f64().unwrap();
+    assert_eq!(mean(0), 0.833333);
+    assert_eq!(v["channels"][1]["a"]["max"], 12_345_777.0);
+    assert_eq!(mean(1), 12_345_727.5);
+    assert_eq!(mean(2), 1.23457e-9);
+    // Large values keep two decimals, so that a small difference stays visible.
+    assert_eq!(mean(4), 101_325.43);
+    for cmd in [&["compare", &p[..], &p[..]][..], &["stats", &p[..]][..]] {
+        let (_, out, _) = run(cmd);
+        for s in ["0.333333 ", "12345777 ", "1.23457e-9 ", "1.5e300"] {
+            assert!(out.contains(s), "{s}: {out}");
+        }
+    }
+    // Full precision stays available.
+    let v = json(&["stats", &p, "-c", "third", "--json"]);
+    assert_eq!(v["channels"][0]["min"], 1.0 / 3.0);
+}
+
 #[test]
 fn meta_and_text_marks_survive_info_cut_and_merge() {
     let p = temp("meta.pltx", &run_file(0.0, "pass"));

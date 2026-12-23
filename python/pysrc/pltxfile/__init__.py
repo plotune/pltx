@@ -21,7 +21,7 @@ import numpy as np
 from . import _pltxfile
 
 __all__ = ["open", "File", "Writer", "verify", "finalize", "CAN_DTYPE"]
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 #: Layout of one CAN or CAN FD frame returned by File.read for CAN channels.
 #: flags: bit 0 transmit, 1 FD, 2 extended identifier, 3 BRS, 4 ESI. data holds

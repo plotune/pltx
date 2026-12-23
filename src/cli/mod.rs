@@ -1,5 +1,6 @@
 //! The `pltx` command.
 
+mod change;
 mod edit;
 mod export;
 mod notes;
@@ -94,6 +95,13 @@ enum Cmd {
     },
     /// Statistics of two recordings side by side, per channel name, with the difference of the means. --from and --to
     /// count from each file's own start. Without -c: every numeric channel of either file, except text channels.
+    ///
+    /// `change` names what changed most and by how much, less what independent noise explains: mean, min, max or spread
+    /// in percent of the larger standard deviation, samples per second, non-finite values, or the value of a constant
+    /// channel. It says how unusual a change is for the channel, not how serious. Another frequency, a shift in time, or
+    /// a shift that is small against the signal's own swing does not show; slow drift can show without a fault.
+    ///
+    /// Numbers have 6 significant digits; `stats --json` has all of them.
     Compare {
         a: String,
         b: String,
@@ -101,6 +109,10 @@ enum Cmd {
         channel: Vec<String>,
         #[command(flatten)]
         window: Window,
+        /// Show only channels that changed by at least this many percent (10 without a number), largest change first.
+        /// 0 shows every difference in the numbers of the table. Write the number after `=`.
+        #[arg(long, value_name = "PERCENT", num_args = 0..=1, require_equals = true, default_missing_value = "10", value_parser = percent)]
+        changed: Option<f64>,
     },
     /// Write channels to CSV or Parquet.
     Export {
@@ -342,10 +354,11 @@ fn dispatch(cmd: &Cmd, ctx: &Ctx, traffic: &std::cell::Cell<Option<crate::Traffi
             b,
             channel,
             window,
+            changed,
         } => {
             let ra = open(a)?;
             let rb = open(b)?;
-            let out = compare(ctx, [(a, &ra), (b, &rb)], channel, window);
+            let out = compare(ctx, [(a, &ra), (b, &rb)], channel, window, *changed);
             traffic.set(add_traffic(ra.traffic(), rb.traffic()));
             return out;
         }
@@ -857,10 +870,6 @@ fn stats_json(s: &crate::Stats) -> Value {
     })
 }
 
-fn opt(x: Option<f64>) -> String {
-    x.map_or("-".to_string(), |v| format!("{v}"))
-}
-
 fn stats<S: Source>(ctx: &Ctx, r: &Reader<S>, names: &[String], w: &Window) -> Res<i32> {
     let (a, b) = window(r, w)?;
     let mut list = vec![];
@@ -892,9 +901,9 @@ fn stats<S: Source>(ctx: &Ctx, r: &Reader<S>, names: &[String], w: &Window) -> R
             n.clone(),
             u.clone().unwrap_or_default(),
             s.count.to_string(),
-            opt(s.min),
-            opt(s.max),
-            opt(s.mean),
+            short(s.min),
+            short(s.max),
+            short(s.mean),
         ]);
     }
     print!("{}", table(&rows, ""));
@@ -913,7 +922,52 @@ fn add_traffic(a: Option<crate::Traffic>, b: Option<crate::Traffic>) -> Option<c
 
 type Opened<'a> = (&'a String, &'a Reader<Box<dyn Source>>);
 
-fn compare(ctx: &Ctx, files: [Opened; 2], names: &[String], w: &Window) -> Res<i32> {
+fn percent(s: &str) -> Result<f64, String> {
+    match s.trim_end_matches('%').parse::<f64>() {
+        Ok(p) if p >= 0.0 && p.is_finite() => Ok(p),
+        _ => Err("expected a percentage of 0 or more".into()),
+    }
+}
+
+/// `x` with 6 significant digits, and at least two decimals so that large values keep their differences. Whole
+/// numbers stay exact.
+fn round6(x: f64) -> f64 {
+    if x == 0.0 || !x.is_finite() || x.fract() == 0.0 {
+        return x;
+    }
+    // Printing and parsing back rounds correctly without overflow at either end.
+    let s = if x.abs() >= 1000.0 {
+        format!("{x:.2}")
+    } else {
+        format!("{x:.5e}")
+    };
+    s.parse().unwrap_or(x)
+}
+
+/// `round6` as text, in scientific notation where plain notation would be long.
+fn short(x: Option<f64>) -> String {
+    let Some(v) = x.map(round6) else {
+        return "-".into();
+    };
+    let plain = format!("{v}");
+    if plain.len() <= 17 && (v == 0.0 || v.abs() >= 1e-4) {
+        plain
+    } else {
+        format!("{v:e}")
+    }
+}
+
+fn compare(
+    ctx: &Ctx,
+    files: [Opened; 2],
+    names: &[String],
+    w: &Window,
+    changed: Option<f64>,
+) -> Res<i32> {
+    // (change in percent, change of the mean relative to its size, json, table row)
+    let mut entries: Vec<(f64, f64, Value, Vec<String>)> = vec![];
+    let mut hidden = 0usize;
+    let mut without_samples = 0usize;
     // Channel names to compare, in the order of the first file, then names only the second file has.
     let mut order: Vec<String> = vec![];
     if names.is_empty() {
@@ -937,7 +991,12 @@ fn compare(ctx: &Ctx, files: [Opened; 2], names: &[String], w: &Window) -> Res<i
         };
         ranges.push(window(r, w).map_err(|e| Fail(format!("{shown}: {}", e.0), e.1, e.2))?);
     }
-    let mut rows_json = vec![];
+    let mut secs = [0.0; 2];
+    for (k, (_, r)) in files.iter().enumerate() {
+        if let Some((lo, hi)) = r.span() {
+            secs[k] = ranges[k].1.min(hi) - ranges[k].0.max(lo);
+        }
+    }
     let mut only: [Vec<String>; 2] = [vec![], vec![]];
     let mut rows = vec![vec![
         "name".to_string(),
@@ -950,7 +1009,10 @@ fn compare(ctx: &Ctx, files: [Opened; 2], names: &[String], w: &Window) -> Res<i
         "max b".into(),
         "mean a".into(),
         "mean b".into(),
+        "std a".into(),
+        "std b".into(),
         "mean b-a".into(),
+        "change".into(),
     ]];
     for n in &order {
         let ids: Vec<Option<usize>> = files
@@ -985,16 +1047,47 @@ fn compare(ctx: &Ctx, files: [Opened; 2], names: &[String], w: &Window) -> Res<i
                     "{n:?} is a CAN channel; statistics need numeric channels"
                 ));
             }
-            st.push(channel_stats(r, id, ranges[k].0, ranges[k].1)?);
+            // A file without data has no window; reading an empty range gives empty statistics.
+            let (from, to) = ranges[k];
+            let (stats, std) = crate::analysis::stats_std(r, id, from, to.max(from))?;
+            st.push(change::Side {
+                stats,
+                std,
+                secs: secs[k],
+            });
             units.push(r.channels()[id].unit.clone());
         }
-        let diff = match (st[0].mean, st[1].mean) {
+        let diff = match (st[0].stats.mean, st[1].stats.mean) {
             (Some(x), Some(y)) => Some(y - x),
             _ => None,
         };
+        let mut change = change::change(&st[0], &st[1]);
+        if units[0] != units[1] && change.percent == 0.0 {
+            change.what = "unit";
+        }
+        if let Some(least) = changed {
+            if st[0].stats.count + st[1].stats.count == 0 {
+                without_samples += 1;
+                continue;
+            }
+            if units[0] == units[1] && (!change.any || change.percent < least) {
+                hidden += 1;
+                continue;
+            }
+        }
+        let std = |s: &change::Side| s.stats.mean.map(|_| s.std);
+        let side = |x: &change::Side| {
+            let s = &x.stats;
+            json!({
+                "count": s.count, "non_finite": s.non_finite,
+                "min": s.min.map(round6), "max": s.max.map(round6), "mean": s.mean.map(round6),
+                "std": std(x).map(|v| num(round6(v))),
+            })
+        };
         let mut o = json!({
-            "name": n, "unit": units[0], "a": stats_json(&st[0]), "b": stats_json(&st[1]),
-            "mean_diff": diff.map(num),
+            "name": n, "unit": units[0], "a": side(&st[0]), "b": side(&st[1]),
+            "mean_diff": diff.map(|d| num(round6(d))), "changed": Some(change.what).filter(|w| !w.is_empty() && (change.percent > 0.0 || *w == "unit")),
+            "change_percent": num(round6(change.percent)),
         });
         let unit = if units[0] != units[1] {
             o["unit_b"] = json!(units[1]);
@@ -1006,20 +1099,44 @@ fn compare(ctx: &Ctx, files: [Opened; 2], names: &[String], w: &Window) -> Res<i
         } else {
             units[0].clone().unwrap_or_default()
         };
-        rows_json.push(o);
-        rows.push(vec![
+        let count = |s: &change::Side| match (s.stats.count, s.stats.non_finite) {
+            (all, 0) => all.to_string(),
+            (all, n) => format!("{all} ({n} non-finite)"),
+        };
+        let row = vec![
             n.clone(),
             unit,
-            st[0].count.to_string(),
-            st[1].count.to_string(),
-            opt(st[0].min),
-            opt(st[1].min),
-            opt(st[0].max),
-            opt(st[1].max),
-            opt(st[0].mean),
-            opt(st[1].mean),
-            opt(diff),
-        ]);
+            count(&st[0]),
+            count(&st[1]),
+            short(st[0].stats.min),
+            short(st[1].stats.min),
+            short(st[0].stats.max),
+            short(st[1].stats.max),
+            short(st[0].stats.mean),
+            short(st[1].stats.mean),
+            short(std(&st[0])),
+            short(std(&st[1])),
+            short(diff),
+            match (change.what, change.percent) {
+                ("unit", _) => "unit".into(),
+                (_, 0.0) => "-".into(),
+                (what, p) if p.is_infinite() => what.into(),
+                (what, p) if p < 1.0 => format!("{what} <1%"),
+                (what, p) => format!("{what} {p:.0}%"),
+            },
+        ];
+        let level = |s: &change::Side| s.stats.mean.unwrap_or(0.0).abs();
+        let relative = diff.map_or(0.0, |d| d.abs() / level(&st[0]).max(level(&st[1])));
+        entries.push((change.percent, relative, o, row));
+    }
+    if changed.is_some() {
+        // Stable: equal changes keep the order of the file.
+        entries.sort_by(|x, y| (y.0.total_cmp(&x.0)).then(y.1.total_cmp(&x.1)));
+    }
+    let mut rows_json = vec![];
+    for (_, _, o, row) in entries {
+        rows_json.push(o);
+        rows.push(row);
     }
     let duration = |r: &Reader<Box<dyn Source>>| r.span().map(|s| s.1 - s.0);
     if ctx.json {
@@ -1031,11 +1148,16 @@ fn compare(ctx: &Ctx, files: [Opened; 2], names: &[String], w: &Window) -> Res<i
                 "from": num(ranges[k].0), "to": num(ranges[k].1),
             })
         };
-        return emit(&json!({
+        let mut o = json!({
             "a": side(0), "b": side(1),
             "channels": rows_json,
             "only_a": only[0], "only_b": only[1],
-        }));
+        });
+        if changed.is_some() {
+            o["hidden"] = json!(hidden);
+            o["without_samples"] = json!(without_samples);
+        }
+        return emit(&o);
     }
     for (k, label) in ["a", "b"].iter().enumerate() {
         let (f, r) = files[k];
@@ -1052,8 +1174,20 @@ fn compare(ctx: &Ctx, files: [Opened; 2], names: &[String], w: &Window) -> Res<i
     println!();
     if rows.len() > 1 {
         print!("{}", table(&rows, ""));
-    } else {
+    } else if hidden + without_samples == 0 {
         println!("no numeric channels in common");
+    }
+    if hidden > 0 {
+        let channels = if hidden == 1 { "channel" } else { "channels" };
+        match changed {
+            Some(p) if p > 0.0 => println!(
+                "not shown: {hidden} {channels} that changed by less than {p}% (--changed=0 shows every difference)"
+            ),
+            _ => println!("not shown: {hidden} {channels} with the same numbers"),
+        }
+    }
+    if without_samples > 0 {
+        println!("without samples in this window, in both files: {without_samples}");
     }
     for (k, label) in ["a", "b"].iter().enumerate() {
         if !only[k].is_empty() {
