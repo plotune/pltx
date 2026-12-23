@@ -154,11 +154,13 @@ def test_meta_and_text_channels(tmp_path):
                          meta={"rig": "bench 2", "software": "fw 1.4"}) as w:
         w.write("speed", np.arange(10.0), np.arange(10.0))
         w.write("Notes", np.full(len(note), 3.0), note)
+        w.write_note("Notes", 4.0, "ikinci")
     f = pltxfile.open(path)
+    assert f.notes() == [(3.0, "çok iyi 🚗"), (4.0, "ikinci")]
     assert f.meta == {"rig": "bench 2", "software": "fw 1.4"}
     assert [c["text"] for c in f.channels] == [False, True]
     t, v = f.read("Notes")
-    assert "".join(chr(int(x)) for x in v[:-1]) == "çok iyi 🚗" and (t == 3.0).all()
+    assert len(t) == len("çok iyi 🚗") + 1 + len("ikinci") + 1
     # Channel entries read back can be written again as they are.
     copy = tmp_path / "copy.pltx"
     with pltxfile.Writer(copy, f.channels, meta=f.meta) as w:
@@ -166,3 +168,16 @@ def test_meta_and_text_channels(tmp_path):
     assert pltxfile.open(copy).meta == f.meta
     with pytest.raises(ValueError):
         pltxfile.Writer(tmp_path / "bad.pltx", ["a"], meta={"rig": 2})
+
+
+def test_notes_command_changes_a_copy_or_the_file(tmp_path):
+    path = tmp_path / "n.pltx"
+    with pltxfile.Writer(path, ["speed"]) as w:
+        w.write("speed", np.arange(10.0), np.arange(10.0))
+    pltx = [str(pathlib.Path(sys.executable).parent / "pltx")]
+    out = tmp_path / "with-note.pltx"
+    subprocess.run(pltx + ["notes", "add", str(path), "--at", "2", "start", "-o", str(out)], check=True)
+    assert pltxfile.open(path).notes() == []
+    assert pltxfile.open(out).notes() == [(2.0, "start")]
+    subprocess.run(pltx + ["notes", "edit", str(out), "0", "başla", "--in-place"], check=True)
+    assert pltxfile.open(out).notes() == [(2.0, "başla")]

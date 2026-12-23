@@ -21,7 +21,8 @@ block. Arrays returned by `read` are ordinary writable numpy arrays.
 
 `f.meta` is the recording's free-form information (strings such as test setup, software version or result); write it
 with `Writer(..., meta={"rig": "bench 2"})`. A channel entry with `"text": True` holds text such as notes: one Unicode
-code point per sample, all with the note's time, and 0 ends a note.
+code point per sample, all with the note's time, and 0 ends a note. `f.notes()` returns `(time, text)` pairs and
+`Writer.write_note(name, time, text)` appends one; `pltx notes` adds, edits or removes notes in an existing file.
 
 ## Record CAN with python-can
 

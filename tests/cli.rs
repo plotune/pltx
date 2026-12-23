@@ -533,3 +533,80 @@ fn meta_and_text_marks_survive_info_cut_and_merge() {
     assert!(err.contains("\"result\" differs"), "{err}");
     assert_eq!(json(&["info", &m, "--json"])["meta"]["result"], "pass");
 }
+
+#[test]
+fn notes_are_added_edited_and_removed_safely() {
+    let p = temp("notes.pltx", &run_file(0.0, "pass"));
+    let dir = std::path::Path::new(&p).parent().unwrap().to_owned();
+    let path = |n: &str| dir.join(n).to_string_lossy().into_owned();
+    let v = json(&["notes", "list", &p, "--json"]);
+    assert_eq!(v["channel"], "Notes");
+    assert_eq!(v["notes"][1]["text"], "ok");
+    // A new note at the same time as existing ones goes after them; the original file is untouched.
+    let a = path("notes-a.pltx");
+    json(&["notes", "add", &p, "--at", "5", "üç ✓", "-o", &a, "--json"]);
+    let texts = |f: &str| -> Vec<String> {
+        json(&["notes", "list", f, "--json"])["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["text"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(texts(&a), ["hi", "ok", "üç ✓"]);
+    assert_eq!(texts(&p), ["hi", "ok"]);
+    json(&["notes", "edit", &a, "0", "hello", "--in-place", "--json"]);
+    json(&["notes", "remove", &a, "1", "--in-place", "--json"]);
+    assert_eq!(texts(&a), ["hello", "üç ✓"]);
+    assert_eq!(json(&["verify", &a, "--json"])["ok"], true);
+    // Other channels and the file information are copied unchanged.
+    for c in ["speed", "temp", "can0"] {
+        assert_eq!(
+            csv(&["read", &p, "-c", c]),
+            csv(&["read", &a, "-c", c]),
+            "{c}"
+        );
+    }
+    assert_eq!(json(&["info", &a, "--json"])["meta"]["result"], "pass");
+    // Failures leave the file as it was and no temporary file behind.
+    let before = std::fs::read(&a).unwrap();
+    assert_ne!(
+        run(&["notes", "add", &a, "--at", "99", "x", "--in-place"]).0,
+        0
+    );
+    assert_ne!(run(&["notes", "edit", &a, "7", "x", "--in-place"]).0, 0);
+    assert_ne!(run(&["notes", "edit", &a, "0", "", "--in-place"]).0, 0);
+    assert_ne!(run(&["notes", "add", &a, "--at", "1", "x"]).0, 0);
+    assert_eq!(std::fs::read(&a).unwrap(), before);
+    assert!(!std::fs::read_dir(&dir).unwrap().any(|e| e
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .ends_with(".tmp")));
+    // A file without notes gets a Notes channel; a finalized file keeps its overview.
+    let (file, _) = sample(2, 100, 10.0, true);
+    let s = temp("notes-s.pltx", &file);
+    json(&["finalize", &s, "--json"]);
+    let levels = json(&["info", &s, "--json"])["overview_levels"].clone();
+    assert_eq!(
+        json(&["notes", "list", &s, "--json"])["notes"],
+        serde_json::json!([])
+    );
+    json(&[
+        "notes",
+        "add",
+        &s,
+        "--at",
+        "2026-01-01T00:00:03Z",
+        "first",
+        "--in-place",
+        "--json",
+    ]);
+    let v = json(&["info", &s, "--json"]);
+    assert_eq!(v["channels"][4]["name"], "Notes");
+    assert_eq!(v["channels"][4]["text"], true);
+    assert_eq!(
+        v["overview_levels"].as_array().unwrap().len(),
+        levels.as_array().unwrap().len() + 1
+    );
+}

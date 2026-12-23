@@ -29,6 +29,7 @@ mod analysis;
 mod encode;
 mod finalize;
 mod format;
+mod notes;
 mod reader;
 #[cfg(feature = "remote")]
 pub mod remote;
@@ -42,6 +43,7 @@ pub mod cli;
 pub use analysis::{overview, stats, Bin, Overview, OverviewSource, Stats};
 pub use finalize::{finalize, finalize_with, FinalizeOptions, Finalized};
 pub use format::CAN_WIDTH;
+pub use notes::{encode_note, read_notes, Note};
 pub use reader::{
     parse_catalog, CanFrame, Channel, Kind, Level, Options, Page, Reader, Segment, LARGE_UNFINISHED,
 };
