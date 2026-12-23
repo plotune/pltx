@@ -101,6 +101,15 @@ enum Cmd {
         channel: Vec<String>,
         #[command(flatten)]
         window: Window,
+        /// Show only channels whose count, minimum, maximum or mean differ at the precision shown.
+        #[arg(long)]
+        changed: bool,
+        /// Order channels by the relative change of the mean, largest first (default: file order).
+        #[arg(long)]
+        sort_by_change: bool,
+        /// Significant digits for minimum, maximum and mean (default: 6 in tables, full precision in JSON).
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=17))]
+        digits: Option<u8>,
     },
     /// Write channels to CSV or Parquet.
     Export {
@@ -342,10 +351,18 @@ fn dispatch(cmd: &Cmd, ctx: &Ctx, traffic: &std::cell::Cell<Option<crate::Traffi
             b,
             channel,
             window,
+            changed,
+            sort_by_change,
+            digits,
         } => {
             let ra = open(a)?;
             let rb = open(b)?;
-            let out = compare(ctx, [(a, &ra), (b, &rb)], channel, window);
+            let view = View {
+                changed: *changed,
+                sort: *sort_by_change,
+                digits: *digits,
+            };
+            let out = compare(ctx, [(a, &ra), (b, &rb)], channel, window, &view);
             traffic.set(add_traffic(ra.traffic(), rb.traffic()));
             return out;
         }
@@ -913,7 +930,61 @@ fn add_traffic(a: Option<crate::Traffic>, b: Option<crate::Traffic>) -> Option<c
 
 type Opened<'a> = (&'a String, &'a Reader<Box<dyn Source>>);
 
-fn compare(ctx: &Ctx, files: [Opened; 2], names: &[String], w: &Window) -> Res<i32> {
+/// How `compare` shows its rows.
+struct View {
+    changed: bool,
+    sort: bool,
+    digits: Option<u8>,
+}
+
+/// `x` rounded to `d` significant digits.
+fn round_sig(x: f64, d: u8) -> f64 {
+    if x == 0.0 || !x.is_finite() {
+        return x;
+    }
+    // Printing in scientific notation and parsing back rounds correctly without overflow at either end.
+    format!("{:.*e}", d as usize - 1, x).parse().unwrap_or(x)
+}
+
+/// A number with `d` significant digits, without trailing zeros, in plain notation where that stays short.
+fn short(x: Option<f64>, d: u8) -> String {
+    match x {
+        None => "-".into(),
+        Some(v) if !v.is_finite() => format!("{v}"),
+        Some(v) => {
+            let r = round_sig(v, d);
+            let plain = format!("{r}");
+            if plain.len() <= d as usize + 8 {
+                plain
+            } else {
+                let e = format!("{:.*e}", d as usize - 1, r);
+                let (m, ex) = e.split_once('e').unwrap_or((&e, "0"));
+                let m = if m.contains('.') {
+                    m.trim_end_matches('0').trim_end_matches('.')
+                } else {
+                    m
+                };
+                format!("{m}e{ex}")
+            }
+        }
+    }
+}
+
+fn compare(ctx: &Ctx, files: [Opened; 2], names: &[String], w: &Window, view: &View) -> Res<i32> {
+    let text_digits = view.digits.unwrap_or(6);
+    let json_num = |x: Option<f64>| -> Value {
+        x.map(|v| num(view.digits.map_or(v, |d| round_sig(v, d))))
+            .unwrap_or(Value::Null)
+    };
+    let stats_out = |s: &crate::Stats| {
+        json!({
+            "count": s.count, "non_finite": s.non_finite,
+            "min": json_num(s.min), "max": json_num(s.max), "mean": json_num(s.mean),
+        })
+    };
+    // (json, table row, relative change of the mean)
+    let mut entries: Vec<(Value, Vec<String>, Option<f64>)> = vec![];
+    let mut unchanged = 0usize;
     // Channel names to compare, in the order of the first file, then names only the second file has.
     let mut order: Vec<String> = vec![];
     if names.is_empty() {
@@ -937,7 +1008,6 @@ fn compare(ctx: &Ctx, files: [Opened; 2], names: &[String], w: &Window) -> Res<i
         };
         ranges.push(window(r, w).map_err(|e| Fail(format!("{shown}: {}", e.0), e.1, e.2))?);
     }
-    let mut rows_json = vec![];
     let mut only: [Vec<String>; 2] = [vec![], vec![]];
     let mut rows = vec![vec![
         "name".to_string(),
@@ -992,9 +1062,30 @@ fn compare(ctx: &Ctx, files: [Opened; 2], names: &[String], w: &Window) -> Res<i
             (Some(x), Some(y)) => Some(y - x),
             _ => None,
         };
+        // Relative to the larger mean; 0 when both are 0.
+        let change = match (st[0].mean, st[1].mean, diff) {
+            (Some(x), Some(y), Some(d)) => {
+                let m = x.abs().max(y.abs());
+                Some(if m == 0.0 { 0.0 } else { d.abs() / m })
+            }
+            _ => None,
+        };
+        let same = |p: Option<f64>, q: Option<f64>| {
+            p.map(|v| round_sig(v, text_digits)) == q.map(|v| round_sig(v, text_digits))
+        };
+        if st[0].count == st[1].count
+            && same(st[0].min, st[1].min)
+            && same(st[0].max, st[1].max)
+            && same(st[0].mean, st[1].mean)
+        {
+            unchanged += 1;
+            if view.changed {
+                continue;
+            }
+        }
         let mut o = json!({
-            "name": n, "unit": units[0], "a": stats_json(&st[0]), "b": stats_json(&st[1]),
-            "mean_diff": diff.map(num),
+            "name": n, "unit": units[0], "a": stats_out(&st[0]), "b": stats_out(&st[1]),
+            "mean_diff": json_num(diff), "mean_change": json_num(change),
         });
         let unit = if units[0] != units[1] {
             o["unit_b"] = json!(units[1]);
@@ -1006,20 +1097,35 @@ fn compare(ctx: &Ctx, files: [Opened; 2], names: &[String], w: &Window) -> Res<i
         } else {
             units[0].clone().unwrap_or_default()
         };
-        rows_json.push(o);
-        rows.push(vec![
+        let d = text_digits;
+        let row = vec![
             n.clone(),
             unit,
             st[0].count.to_string(),
             st[1].count.to_string(),
-            opt(st[0].min),
-            opt(st[1].min),
-            opt(st[0].max),
-            opt(st[1].max),
-            opt(st[0].mean),
-            opt(st[1].mean),
-            opt(diff),
-        ]);
+            short(st[0].min, d),
+            short(st[1].min, d),
+            short(st[0].max, d),
+            short(st[1].max, d),
+            short(st[0].mean, d),
+            short(st[1].mean, d),
+            short(diff, d),
+        ];
+        entries.push((o, row, change));
+    }
+    if view.sort {
+        // Stable: equal changes keep file order; channels without a mean go last.
+        entries.sort_by(|x, y| match (x.2, y.2) {
+            (Some(p), Some(q)) => q.total_cmp(&p),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        });
+    }
+    let mut rows_json = vec![];
+    for (o, row, _) in entries {
+        rows_json.push(o);
+        rows.push(row);
     }
     let duration = |r: &Reader<Box<dyn Source>>| r.span().map(|s| s.1 - s.0);
     if ctx.json {
@@ -1034,6 +1140,7 @@ fn compare(ctx: &Ctx, files: [Opened; 2], names: &[String], w: &Window) -> Res<i
         return emit(&json!({
             "a": side(0), "b": side(1),
             "channels": rows_json,
+            "unchanged": unchanged,
             "only_a": only[0], "only_b": only[1],
         }));
     }
@@ -1052,8 +1159,13 @@ fn compare(ctx: &Ctx, files: [Opened; 2], names: &[String], w: &Window) -> Res<i
     println!();
     if rows.len() > 1 {
         print!("{}", table(&rows, ""));
+    } else if view.changed && unchanged > 0 {
+        println!("no changes");
     } else {
         println!("no numeric channels in common");
+    }
+    if view.changed && unchanged > 0 {
+        println!("{unchanged} unchanged channels not shown");
     }
     for (k, label) in ["a", "b"].iter().enumerate() {
         if !only[k].is_empty() {
