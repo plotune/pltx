@@ -21,6 +21,12 @@ Notes for AI agents that read PLTX files with this tool, and for agents that cha
 - `overview` uses the stored overview index when one matches the request (`"source": "index"`), otherwise it reads raw
   data (`"source": "scan"`). For a large remote file without a matching index it stops with exit code 2 and the
   estimated size; add `--scan` only if reading that much is acceptable.
+- `stats` without `-c` summarises every numeric channel. `compare A B` gives the same numbers for two files side by
+  side, matched by channel name, with `mean_diff` (B minus A) and the names found in only one file (`only_a`,
+  `only_b`). `--from` and `--to` count from each file's own start.
+- `info` shows the recording's `meta` (free-form strings such as test setup, software version or result; FORMAT.md)
+  and marks text channels (`"text": true`, such as notes: one Unicode code point per sample, 0 ends a text). `stats`
+  and `compare` leave text and CAN channels out unless named.
 - `verify` checks every checksum, pointer and time order. A file that fails it may still be partly readable.
 - `finalize` changes the file in place. Use it only on a local copy that no recorder is writing. It also adds a
   1,024-bin overview to files that have none. If the tail it would drop still holds intact commits, the file is
@@ -30,7 +36,7 @@ Notes for AI agents that read PLTX files with this tool, and for agents that cha
   sample of every input, so samples present in two inputs appear twice; `cut` the inputs first if they overlap.
 - `import` takes units from column headers such as `speed [km/h]` or `speed (km/h)`, or from a fourth `unit` column
   in the `channel,time,value` layout; descriptions are not carried. The catalog of a file made by `cut` or `merge`
-  keeps everything.
+  keeps everything; `meta` stays on the first entry, and `merge` keeps the first file's value when two differ.
 
 ## Changing this repository
 

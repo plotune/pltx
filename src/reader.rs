@@ -41,6 +41,14 @@ pub struct Channel {
     pub json: Value,
 }
 
+impl Channel {
+    /// True when the catalog entry carries `"text": true`: a numeric channel whose samples are Unicode code points
+    /// (see FORMAT.md, Text channels).
+    pub fn is_text(&self) -> bool {
+        self.json.get("text") == Some(&Value::Bool(true))
+    }
+}
+
 /// One segment of the root index.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Segment {
@@ -532,6 +540,16 @@ impl<S: Source> Reader<S> {
     /// Creation time in Unix seconds, if the recorder stored it.
     pub fn created(&self) -> Option<f64> {
         self.channels.first()?.json.get("created")?.as_f64()
+    }
+    /// The `meta` object of the first catalog entry: free-form information about the recording. Only string values
+    /// are returned; others are ignored, as FORMAT.md asks.
+    pub fn meta(&self) -> Vec<(String, String)> {
+        let Some(Value::Object(m)) = self.channels.first().and_then(|c| c.json.get("meta")) else {
+            return vec![];
+        };
+        m.iter()
+            .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+            .collect()
     }
     pub fn find(&self, name: &str) -> Option<usize> {
         self.channels.iter().position(|c| c.name == name)

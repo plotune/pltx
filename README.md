@@ -53,7 +53,8 @@ To build from source: `cargo build --release --features cli`, or `maturin build`
 ```sh
 pltx info run.pltx                                   # channels, units, time span
 pltx read run.pltx -c speed --from 10 --to 20        # CSV on stdout
-pltx stats run.pltx -c speed -c temperature          # count, min, max, mean
+pltx stats run.pltx                                  # count, min, max, mean of every signal
+pltx compare run-1.pltx run-2.pltx                   # two runs side by side, with the change in the mean
 pltx import data.csv -o data.pltx                    # from CSV; "speed [km/h]" headers give units
 pltx export run.pltx --all -o run.parquet            # to CSV or Parquet
 ```
@@ -119,7 +120,7 @@ ESP32-S3 board, with output byte-identical to the same recording made on a PC.
 | Part | Language | What it does | Package |
 | --- | --- | --- | --- |
 | [`src/`](src) | Rust | Reader, writer, finalize, verify; local files, HTTP ranges and S3 | `pltx` (crates.io) |
-| `pltx` command | Rust | `info`, `read`, `overview`, `stats`, `export`, `verify`, `finalize`, `import`, `cut`, `merge` | `pltx` with `--features cli`, or `pltxfile` |
+| `pltx` command | Rust | `info`, `read`, `overview`, `stats`, `compare`, `export`, `verify`, `finalize`, `import`, `cut`, `merge` | `pltx` with `--features cli`, or `pltxfile` |
 | [`python/`](python) | Python | numpy arrays in and out, built on the Rust library | `pltxfile` (PyPI) |
 | [`c/`](c) | C99 | Writer for microcontrollers | copy two files |
 | [`FORMAT.md`](FORMAT.md) | | The specification, revision 3 | |

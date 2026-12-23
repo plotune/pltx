@@ -123,6 +123,18 @@ fn write_all(w: &mut Writer<impl std::io::Write>, widths: &[usize], series: &[Se
     Ok(total)
 }
 
+/// Put the recording's `meta` on the first entry, where FORMAT.md keeps it, and nowhere else.
+fn place_meta(catalog: &mut [Value], meta: Option<Value>) {
+    for e in catalog.iter_mut() {
+        if let Some(o) = e.as_object_mut() {
+            o.remove("meta");
+        }
+    }
+    if let (Some(m), Some(first)) = (meta, catalog.first_mut()) {
+        first["meta"] = m;
+    }
+}
+
 fn writer(
     out: &Path,
     catalog: &[Value],
@@ -407,7 +419,8 @@ pub fn cut<S: Source>(
         names.iter().map(|n| channel(r, n)).collect::<Res<_>>()?
     };
     let (a, b) = window(r, w)?;
-    let catalog: Vec<Value> = ids.iter().map(|&i| r.channels()[i].json.clone()).collect();
+    let mut catalog: Vec<Value> = ids.iter().map(|&i| r.channels()[i].json.clone()).collect();
+    place_meta(&mut catalog, r.channels()[0].json.get("meta").cloned());
     let widths = widths(&catalog)?;
     let mut wr = writer(out, &catalog, r.created())?;
     let mut total = 0u64;
@@ -491,6 +504,28 @@ pub fn merge(ctx: &Ctx, inputs: &[String], out: &Path, overview: bool) -> Res<i3
         }
         map.push(m);
     }
+    // File information: the first file's keys, then keys only later files have.
+    let mut meta = serde_json::Map::new();
+    for (i, r) in readers.iter().enumerate() {
+        if let Some(Value::Object(m)) = r.channels().first().and_then(|c| c.json.get("meta")) {
+            for (k, v) in m {
+                match meta.get(k) {
+                    None => {
+                        meta.insert(k.clone(), v.clone());
+                    }
+                    Some(old) if old != v => eprintln!(
+                        "warning: meta {k:?} differs in {}; keeping the earlier value",
+                        inputs[i]
+                    ),
+                    _ => {}
+                }
+            }
+        }
+    }
+    place_meta(
+        &mut catalog,
+        (!meta.is_empty()).then_some(Value::Object(meta)),
+    );
     let created = readers
         .iter()
         .filter_map(|r| r.created())

@@ -76,6 +76,7 @@ impl File {
             d.set_item("unit", &c.unit)?;
             d.set_item("description", &c.description)?;
             d.set_item("source", &c.source)?;
+            d.set_item("text", c.is_text())?;
             d.set_item(
                 "enum",
                 c.labels
@@ -102,6 +103,10 @@ impl File {
 
     fn created(&self) -> Option<f64> {
         self.r.created()
+    }
+
+    fn meta(&self) -> Vec<(String, String)> {
+        self.r.meta()
     }
 
     /// Times and values of one channel as little-endian bytes: 8 per time, 8 per number or 72 per CAN frame.

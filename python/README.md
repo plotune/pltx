@@ -19,6 +19,10 @@ with pltxfile.Writer("copy.pltx", f.channels[:1]) as w:   # same name and unit
 `close()` writes the samples still buffered, the root index and a 1,024-bin overview. `File` also works in a `with`
 block. Arrays returned by `read` are ordinary writable numpy arrays.
 
+`f.meta` is the recording's free-form information (strings such as test setup, software version or result); write it
+with `Writer(..., meta={"rig": "bench 2"})`. A channel entry with `"text": True` holds text such as notes: one Unicode
+code point per sample, all with the note's time, and 0 ends a note.
+
 ## Record CAN with python-can
 
 Frames from any [python-can](https://python-can.readthedocs.io) interface go into a CAN channel as a structured

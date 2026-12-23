@@ -10,6 +10,10 @@ There may be a gap between the catalog block and the first block after it. Reade
 
 Numeric channels can include `enum`, an array of unique finite number and string pairs, such as `[[0,"Off"],[1,"On"]]`. Preserve the numeric sample and display unknown codes numerically.
 
+The first entry may also carry `meta`, an object of string keys and string values with free-form information about the whole recording, such as the test setup, the software version or the result. Keys are not empty. Readers ignore values that are not strings. Tools that copy a recording keep `meta` on the first entry.
+
+A numeric channel with `"text": true` holds text, such as notes written during a recording. Only the boolean `true` marks it; readers go by the mark, never by the channel name. It has no `enum`. Each sample is one Unicode scalar value (a code point that is not a surrogate). All samples of one text share its time, and a sample with value 0 at that time ends the text. Several texts may share a time; the 0 separates them, so tools must keep the order of samples with equal times and never drop repeated times. A text without its closing 0, as in a file cut short, is ignored. A value that is not a Unicode scalar value reads as U+FFFD. A reader that does not know the mark shows an ordinary numeric channel.
+
 Timestamps are finite binary64 seconds on one time axis. Preserve source order at equal times. Times within a channel are nondecreasing. The next segment must start at or after the preceding maximum. Time windows include both endpoints. Numeric samples retain their binary64 bit patterns.
 
 ## Finding a page

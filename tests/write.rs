@@ -402,3 +402,24 @@ fn enum_rules_are_enforced_on_write() {
     )
     .is_ok());
 }
+
+#[test]
+fn writer_checks_meta_and_text_marks() {
+    use serde_json::{json, Value};
+    let ok =
+        |c: Value| Writer::new(vec![], c.as_array().unwrap(), &WriterOptions::default()).is_ok();
+    assert!(ok(
+        json!([{"name": "a", "meta": {"rig": "2"}}, {"name": "n", "text": true}])
+    ));
+    assert!(!ok(
+        json!([{"name": "a"}, {"name": "b", "meta": {"rig": "2"}}])
+    ));
+    assert!(!ok(json!([{"name": "a", "meta": {"rig": 2}}])));
+    assert!(!ok(json!([{"name": "a", "meta": {"": "x"}}])));
+    assert!(!ok(json!([{"name": "a", "meta": "x"}])));
+    assert!(!ok(json!([{"name": "n", "text": 1}])));
+    assert!(!ok(json!([{"name": "n", "text": true, "kind": "can"}])));
+    assert!(!ok(
+        json!([{"name": "n", "text": true, "enum": [[0, "x"]]}])
+    ));
+}

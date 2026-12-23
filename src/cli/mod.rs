@@ -82,10 +82,20 @@ enum Cmd {
         #[arg(long)]
         scan: bool,
     },
-    /// Count, minimum, maximum and mean of numeric channels, from raw samples.
+    /// Count, minimum, maximum and mean of numeric channels, from raw samples. Without -c: every numeric channel.
     Stats {
         file: String,
-        #[arg(short, long, required = true)]
+        #[arg(short, long)]
+        channel: Vec<String>,
+        #[command(flatten)]
+        window: Window,
+    },
+    /// Statistics of two recordings side by side, per channel name, with the difference of the means. --from and --to
+    /// count from each file's own start. Without -c: every numeric channel of either file.
+    Compare {
+        a: String,
+        b: String,
+        #[arg(short, long)]
         channel: Vec<String>,
         #[command(flatten)]
         window: Window,
@@ -318,6 +328,18 @@ fn dispatch(cmd: &Cmd, ctx: &Ctx, traffic: &std::cell::Cell<Option<crate::Traffi
             output,
             no_overview,
         } => return edit::merge(ctx, files, output, !no_overview),
+        Cmd::Compare {
+            a,
+            b,
+            channel,
+            window,
+        } => {
+            let ra = open(a)?;
+            let rb = open(b)?;
+            let out = compare(ctx, [(a, &ra), (b, &rb)], channel, window);
+            traffic.set(add_traffic(ra.traffic(), rb.traffic()));
+            return out;
+        }
         _ => {}
     }
     if let Cmd::Verify { file } = cmd {
@@ -506,6 +528,9 @@ fn info<S: Source>(ctx: &Ctx, r: &Reader<S>, file: &str, counts: bool) -> Res<i3
                     "id": i, "name": c.name, "kind": if c.kind == Kind::Can { "can" } else { "numeric" },
                     "unit": c.unit, "description": c.description, "source": c.source,
                 });
+                if c.is_text() {
+                    o["text"] = json!(true);
+                }
                 if !c.labels.is_empty() {
                     o["enum"] = json!(c.labels.iter().map(|(v, s)| json!([num(*v), s])).collect::<Vec<_>>());
                 }
@@ -526,6 +551,7 @@ fn info<S: Source>(ctx: &Ctx, r: &Reader<S>, file: &str, counts: bool) -> Res<i3
             "duration": span.map(|s| num(s.1 - s.0)),
             "start_iso": span.filter(|s| time::looks_unix(s.0)).map(|s| time::iso(s.0)),
             "created": r.created(),
+            "meta": r.meta().into_iter().map(|(k, v)| (k, Value::String(v))).collect::<serde_json::Map<String, Value>>(),
             "segments": r.segments().len(),
             "directory_copy": r.has_directory_copy(),
             "overview_levels": levels.iter().map(|l| json!({"channel": l.channel, "bins": l.bins})).collect::<Vec<_>>(),
@@ -577,6 +603,15 @@ fn info<S: Source>(ctx: &Ctx, r: &Reader<S>, file: &str, counts: bool) -> Res<i3
         }
         None => o += "span      no data yet\n",
     }
+    let meta = r.meta();
+    if !meta.is_empty() {
+        o += "meta\n";
+        let rows: Vec<Vec<String>> = meta
+            .into_iter()
+            .map(|(k, v)| vec![k, v.replace('\n', "\\n")])
+            .collect();
+        o += &table(&rows, "  ");
+    }
     o += &format!(
         "segments  {}\nchannels  {}\n",
         r.segments().len(),
@@ -598,6 +633,8 @@ fn info<S: Source>(ctx: &Ctx, r: &Reader<S>, file: &str, counts: bool) -> Res<i3
             c.name.clone(),
             if c.kind == Kind::Can {
                 "can"
+            } else if c.is_text() {
+                "text"
             } else {
                 "numeric"
             }
@@ -769,43 +806,70 @@ fn overview<S: Source>(
     Ok(0)
 }
 
+/// Numeric channels to summarise: the named ones, or every numeric channel that is not text.
+fn numeric_ids<S: Source>(r: &Reader<S>, names: &[String]) -> Res<Vec<usize>> {
+    if names.is_empty() {
+        return Ok((0..r.channels().len())
+            .filter(|&i| r.channels()[i].kind == Kind::Numeric && !r.channels()[i].is_text())
+            .collect());
+    }
+    names
+        .iter()
+        .map(|n| {
+            let id = channel(r, n)?;
+            if r.channels()[id].kind != Kind::Numeric {
+                return fail(format!(
+                    "{n:?} is a CAN channel; statistics need numeric channels"
+                ));
+            }
+            Ok(id)
+        })
+        .collect()
+}
+
+fn channel_stats<S: Source>(r: &Reader<S>, id: usize, a: f64, b: f64) -> Res<crate::Stats> {
+    Ok(if a <= b {
+        crate::stats(r, id, a, b)?
+    } else {
+        crate::Stats {
+            count: 0,
+            non_finite: 0,
+            min: None,
+            max: None,
+            mean: None,
+        }
+    })
+}
+
+fn stats_json(s: &crate::Stats) -> Value {
+    json!({
+        "count": s.count, "non_finite": s.non_finite,
+        "min": s.min.map(num), "max": s.max.map(num), "mean": s.mean.map(num),
+    })
+}
+
+fn opt(x: Option<f64>) -> String {
+    x.map_or("-".to_string(), |v| format!("{v}"))
+}
+
 fn stats<S: Source>(ctx: &Ctx, r: &Reader<S>, names: &[String], w: &Window) -> Res<i32> {
     let (a, b) = window(r, w)?;
     let mut list = vec![];
-    for n in names {
-        let id = channel(r, n)?;
-        if r.channels()[id].kind != Kind::Numeric {
-            return fail(format!(
-                "{n:?} is a CAN channel; statistics need numeric channels"
-            ));
-        }
-        let s = if a <= b {
-            crate::stats(r, id, a, b)?
-        } else {
-            crate::Stats {
-                count: 0,
-                non_finite: 0,
-                min: None,
-                max: None,
-                mean: None,
-            }
-        };
-        list.push((
-            r.channels()[id].name.clone(),
-            r.channels()[id].unit.clone(),
-            s,
-        ));
+    for id in numeric_ids(r, names)? {
+        let c = &r.channels()[id];
+        list.push((c.name.clone(), c.unit.clone(), channel_stats(r, id, a, b)?));
     }
     if ctx.json {
         return emit(&json!({
             "from": num(a), "to": num(b),
-            "channels": list.iter().map(|(n, u, s)| json!({
-                "name": n, "unit": u, "count": s.count, "non_finite": s.non_finite,
-                "min": s.min.map(num), "max": s.max.map(num), "mean": s.mean.map(num),
-            })).collect::<Vec<_>>(),
+            "channels": list.iter().map(|(n, u, s)| {
+                let mut o = stats_json(s);
+                o["name"] = json!(n);
+                o["unit"] = json!(u);
+                o
+            }).collect::<Vec<_>>(),
         }));
     }
-    let f = |x: Option<f64>| x.map_or("-".to_string(), |v| format!("{v}"));
     let mut rows = vec![vec![
         "name".to_string(),
         "unit".into(),
@@ -819,12 +883,169 @@ fn stats<S: Source>(ctx: &Ctx, r: &Reader<S>, names: &[String], w: &Window) -> R
             n.clone(),
             u.clone().unwrap_or_default(),
             s.count.to_string(),
-            f(s.min),
-            f(s.max),
-            f(s.mean),
+            opt(s.min),
+            opt(s.max),
+            opt(s.mean),
         ]);
     }
     print!("{}", table(&rows, ""));
+    Ok(0)
+}
+
+fn add_traffic(a: Option<crate::Traffic>, b: Option<crate::Traffic>) -> Option<crate::Traffic> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(crate::Traffic {
+            requests: x.requests + y.requests,
+            bytes: x.bytes + y.bytes,
+        }),
+        (x, y) => x.or(y),
+    }
+}
+
+type Opened<'a> = (&'a String, &'a Reader<Box<dyn Source>>);
+
+fn compare(ctx: &Ctx, files: [Opened; 2], names: &[String], w: &Window) -> Res<i32> {
+    // Channel names to compare, in the order of the first file, then names only the second file has.
+    let mut order: Vec<String> = vec![];
+    if names.is_empty() {
+        for (_, r) in files {
+            for id in numeric_ids(r, &[])? {
+                let n = &r.channels()[id].name;
+                if !order.contains(n) {
+                    order.push(n.clone());
+                }
+            }
+        }
+    } else {
+        order = names.to_vec();
+    }
+    let mut ranges = vec![];
+    for (_, r) in files {
+        ranges.push(window(r, w)?);
+    }
+    let mut rows_json = vec![];
+    let mut only: [Vec<String>; 2] = [vec![], vec![]];
+    let mut rows = vec![vec![
+        "name".to_string(),
+        "unit".into(),
+        "count a".into(),
+        "count b".into(),
+        "min a".into(),
+        "min b".into(),
+        "max a".into(),
+        "max b".into(),
+        "mean a".into(),
+        "mean b".into(),
+        "mean b-a".into(),
+    ]];
+    for n in &order {
+        let ids: Vec<Option<usize>> = files
+            .iter()
+            .map(|(_, r)| {
+                if names.is_empty() {
+                    r.find(n).filter(|&i| {
+                        r.channels()[i].kind == Kind::Numeric && !r.channels()[i].is_text()
+                    })
+                } else {
+                    channel(r, n).ok()
+                }
+            })
+            .collect();
+        let (ia, ib) = match (ids[0], ids[1]) {
+            (Some(x), Some(y)) => (x, y),
+            (None, None) => {
+                // An explicit name missing from both files: report it like the other commands do.
+                channel(files[0].1, n)?;
+                return fail(format!("no channel named {n:?} in either file"));
+            }
+            (x, _) => {
+                only[if x.is_some() { 0 } else { 1 }].push(n.clone());
+                continue;
+            }
+        };
+        let mut st = vec![];
+        let mut units = vec![];
+        for (k, ((_, r), id)) in files.iter().zip([ia, ib]).enumerate() {
+            if r.channels()[id].kind != Kind::Numeric {
+                return fail(format!(
+                    "{n:?} is a CAN channel; statistics need numeric channels"
+                ));
+            }
+            st.push(channel_stats(r, id, ranges[k].0, ranges[k].1)?);
+            units.push(r.channels()[id].unit.clone());
+        }
+        let diff = match (st[0].mean, st[1].mean) {
+            (Some(x), Some(y)) => Some(y - x),
+            _ => None,
+        };
+        let mut o = json!({
+            "name": n, "unit": units[0], "a": stats_json(&st[0]), "b": stats_json(&st[1]),
+            "mean_diff": diff.map(num),
+        });
+        let unit = if units[0] != units[1] {
+            o["unit_b"] = json!(units[1]);
+            format!(
+                "{} | {}",
+                units[0].clone().unwrap_or_default(),
+                units[1].clone().unwrap_or_default()
+            )
+        } else {
+            units[0].clone().unwrap_or_default()
+        };
+        rows_json.push(o);
+        rows.push(vec![
+            n.clone(),
+            unit,
+            st[0].count.to_string(),
+            st[1].count.to_string(),
+            opt(st[0].min),
+            opt(st[1].min),
+            opt(st[0].max),
+            opt(st[1].max),
+            opt(st[0].mean),
+            opt(st[1].mean),
+            opt(diff),
+        ]);
+    }
+    let duration = |r: &Reader<Box<dyn Source>>| r.span().map(|s| s.1 - s.0);
+    if ctx.json {
+        let side = |k: usize| {
+            let (f, r) = files[k];
+            json!({
+                "file": if f.contains("://") { crate::remote::display_url(f) } else { f.clone() },
+                "duration": duration(r).map(num),
+                "from": num(ranges[k].0), "to": num(ranges[k].1),
+            })
+        };
+        return emit(&json!({
+            "a": side(0), "b": side(1),
+            "channels": rows_json,
+            "only_a": only[0], "only_b": only[1],
+        }));
+    }
+    for (k, label) in ["a", "b"].iter().enumerate() {
+        let (f, r) = files[k];
+        let shown = if f.contains("://") {
+            crate::remote::display_url(f)
+        } else {
+            f.clone()
+        };
+        match duration(r) {
+            Some(d) => println!("{label}  {shown} ({d:.3} s)"),
+            None => println!("{label}  {shown} (no data yet)"),
+        }
+    }
+    println!();
+    if rows.len() > 1 {
+        print!("{}", table(&rows, ""));
+    } else {
+        println!("no numeric channels in common");
+    }
+    for (k, label) in ["a", "b"].iter().enumerate() {
+        if !only[k].is_empty() {
+            println!("only in {label}: {}", only[k].join(", "));
+        }
+    }
     Ok(0)
 }
 
