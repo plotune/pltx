@@ -638,6 +638,7 @@ fn compare_changed_keeps_what_changed_largest_first() {
         out.contains("not shown: 5 channels that changed by less than 10%"),
         "{out}"
     );
+    assert!(out.contains("(b at 5 s)"), "{out}");
     assert!(
         out.contains("(400 non-finite)") && out.contains("  no data\n"),
         "{out}"
@@ -656,6 +657,91 @@ fn compare_changed_keeps_what_changed_largest_first() {
     ] {
         assert_eq!(run(&["compare", &a, &b, bad]).0, 2, "{bad}");
     }
+}
+
+/// 60 seconds at 100 samples per second from `start` on, one channel.
+fn run_at(start: f64, f: &dyn Fn(f64) -> f64) -> Vec<u8> {
+    use pltx::{numeric_channel, Writer, WriterOptions};
+    let cat = [numeric_channel("v", None)];
+    let mut w = Writer::new(vec![], &cat, &WriterOptions::default()).unwrap();
+    for i in 0..6000 {
+        w.push(0, start + i as f64 / 100.0, f(i as f64 / 100.0))
+            .unwrap();
+    }
+    w.finish().unwrap()
+}
+
+#[test]
+fn compare_names_a_fault_in_a_part_of_the_run() {
+    let course = |t: f64| 1500.0 + 1400.0 * (t / 3.0).sin();
+    let a = temp("part-a.pltx", &run_at(1000.0, &course));
+    let b = temp(
+        "part-b.pltx",
+        &run_at(5000.0, &|t| course(t) * if t > 30.0 { 0.4 } else { 1.0 }),
+    );
+    let v = json(&["compare", &a, &b, "--changed", "--json"]);
+    let list = [&v["channels"], &v["possible"]];
+    assert_eq!(list.map(|l| l.as_array().unwrap().len()), [0, 1], "{v}");
+    assert_eq!(
+        (&v["possible"][0]["name"], &v["hidden"]),
+        (&Value::from("v"), &Value::from(0))
+    );
+    let (_, out, _) = run(&["compare", &a, &b, "--changed"]);
+    assert!(
+        out.contains("slow noise, or a fault in part of the run: v (mean "),
+        "{out}"
+    );
+    let (_, out, _) = run(&["compare", &a, &b]);
+    assert!(
+        out.lines()
+            .any(|l| l.contains("  mean ") && l.ends_with("%?")),
+        "{out}"
+    );
+    let v = json(&["compare", &a, &b, "--json"]);
+    assert_eq!(
+        (&v["channels"][0]["uncertain"], &v["channels"][0]["changed"]),
+        (&Value::from(true), &Value::from("mean"))
+    );
+    // Only the faulty part: a certain change.
+    let part = ["compare", &a, &b, "--changed", "--from", "30", "--json"];
+    assert_eq!(json(&part)["channels"][0]["name"], "v");
+}
+
+#[test]
+fn times_of_the_extremes_count_from_each_files_own_start() {
+    let peaks = |at: f64| {
+        move |t: f64| {
+            if t == at || t == at + 9.0 {
+                5.0
+            } else {
+                (t * 7.0).sin()
+            }
+        }
+    };
+    let a = temp("at-a.pltx", &run_at(1000.0, &peaks(20.0)));
+    let b = temp("at-b.pltx", &run_at(1_767_225_600.0, &peaks(40.0)));
+    let v = json(&["compare", &a, &b, "--json"]);
+    // The first of the two equal peaks.
+    let c = &v["channels"][0];
+    assert_eq!(
+        (&c["a"]["max_at"], &c["b"]["max_at"]),
+        (&Value::from(20.0), &Value::from(40.0))
+    );
+    // Times that are no whole microseconds still lead back to their sample.
+    use pltx::{numeric_channel, Writer, WriterOptions};
+    let cat = [numeric_channel("v", None)];
+    let mut w = Writer::new(vec![], &cat, &WriterOptions::default()).unwrap();
+    for i in 0..3000 {
+        w.push(0, i as f64 / 3000.0, if i == 1001 { 5.0 } else { 0.0 })
+            .unwrap();
+    }
+    let p = temp("thirds.pltx", &w.finish().unwrap());
+    let at = json(&["stats", &p, "--json"])["channels"][0]["max_at"].to_string();
+    let v = json(&["stats", &p, "--from", &at, "--to", &at, "--json"]);
+    assert_eq!(
+        (&v["channels"][0]["count"], &v["channels"][0]["max"]),
+        (&Value::from(1), &Value::from(5.0))
+    );
 }
 
 #[test]
@@ -687,6 +773,15 @@ fn tables_and_compare_round_to_six_digits() {
             assert!(out.contains(s), "{s}: {out}");
         }
     }
+    // First times of the minimum and maximum, from the start of the recording also in a window.
+    let v = json(&["stats", &p, "-c", "counter", "--from", "0.5", "--json"]);
+    let c = &v["channels"][0];
+    assert_eq!(
+        (&c["min_at"], &c["max_at"]),
+        (&Value::from(0.5), &Value::from(0.99))
+    );
+    let std = c["std"].as_f64().unwrap();
+    assert!((std - (2499.0f64 / 12.0).sqrt()).abs() < 1e-9, "{std}");
     // Full precision stays available.
     let v = json(&["stats", &p, "-c", "third", "--json"]);
     assert_eq!(v["channels"][0]["min"], 1.0 / 3.0);

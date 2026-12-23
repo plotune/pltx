@@ -16,6 +16,7 @@ fn err(e: std::io::Error) -> PyErr {
 
 #[pyclass(module = "pltxfile._pltxfile")]
 struct File {
+    location: String,
     r: Reader<Box<dyn Source>>,
 }
 
@@ -45,9 +46,10 @@ impl File {
     #[new]
     fn new(py: Python<'_>, location: &str) -> PyResult<Self> {
         let location = location.to_owned();
+        let source = location.clone();
         let warn = |m: &str| eprintln!("pltx warning: {m}");
         py.detach(move || {
-            let src = pltx::remote::open_any(&location)?;
+            let src = pltx::remote::open_any(&source)?;
             Reader::open_with(
                 src,
                 &pltx::Options {
@@ -56,7 +58,7 @@ impl File {
                 },
             )
         })
-        .map(|r| File { r })
+        .map(|r| File { location, r })
         .map_err(err)
     }
 
@@ -184,13 +186,7 @@ impl File {
         let s = if a <= b {
             py.detach(|| pltx::stats(&self.r, id, a, b)).map_err(err)?
         } else {
-            pltx::Stats {
-                count: 0,
-                non_finite: 0,
-                min: None,
-                max: None,
-                mean: None,
-            }
+            pltx::Stats::default()
         };
         let d = PyDict::new(py);
         d.set_item("count", s.count)?;
@@ -198,6 +194,9 @@ impl File {
         d.set_item("min", s.min)?;
         d.set_item("max", s.max)?;
         d.set_item("mean", s.mean)?;
+        d.set_item("std", s.std)?;
+        d.set_item("min_at", pltx::cli::offset(&self.r, s.min_at))?;
+        d.set_item("max_at", pltx::cli::offset(&self.r, s.max_at))?;
         Ok(d)
     }
 
@@ -408,6 +407,28 @@ impl Writer {
     }
 }
 
+/// The object of `pltx compare --json`, as JSON text.
+#[pyfunction]
+#[pyo3(signature = (a, b, names, start=None, end=None, changed=None))]
+fn compare(
+    py: Python<'_>,
+    a: &File,
+    b: &File,
+    names: Vec<String>,
+    start: Option<f64>,
+    end: Option<f64>,
+    changed: Option<f64>,
+) -> PyResult<String> {
+    let (wa, wb) = (a.window(start, end), b.window(start, end));
+    let files = [
+        pltx::cli::Input::new(&a.location, &a.r, wa.0, wa.1),
+        pltx::cli::Input::new(&b.location, &b.r, wb.0, wb.1),
+    ];
+    py.detach(|| pltx::cli::compare_json(files, &names, changed))
+        .map(|v| v.to_string())
+        .map_err(PyValueError::new_err)
+}
+
 /// Run the `pltx` command with these arguments. Returns the exit code.
 #[pyfunction]
 fn cli_main(py: Python<'_>, argv: Vec<String>) -> i32 {
@@ -420,6 +441,7 @@ fn _pltxfile(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Writer>()?;
     m.add_function(wrap_pyfunction!(verify, m)?)?;
     m.add_function(wrap_pyfunction!(finalize, m)?)?;
+    m.add_function(wrap_pyfunction!(compare, m)?)?;
     m.add_function(wrap_pyfunction!(cli_main, m)?)?;
     Ok(())
 }

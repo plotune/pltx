@@ -20,8 +20,8 @@ import numpy as np
 
 from . import _pltxfile
 
-__all__ = ["open", "File", "Writer", "verify", "finalize", "CAN_DTYPE"]
-__version__ = "0.3.1"
+__all__ = ["open", "File", "Writer", "compare", "verify", "finalize", "CAN_DTYPE"]
+__version__ = "0.4.0"
 
 #: Layout of one CAN or CAN FD frame returned by File.read for CAN channels.
 #: flags: bit 0 transmit, 1 FD, 2 extended identifier, 3 BRS, 4 ESI. data holds
@@ -116,7 +116,10 @@ class File:
         return self._f.count(name, start, end)
 
     def stats(self, name: str, start: float | None = None, end: float | None = None) -> dict:
-        """count, non_finite, min, max and mean, computed from raw samples."""
+        """count, non_finite, min, max, mean and std, computed from raw samples.
+
+        min_at and max_at are the first times of the minimum and maximum, in seconds from the start of the recording.
+        """
         return self._f.stats(name, start, end)
 
     def overview(self, name: str, bins: int = 1024, start: float | None = None, end: float | None = None) -> dict:
@@ -144,6 +147,29 @@ class File:
 def open(location: str) -> File:  # noqa: A001 - mirrors the builtin on purpose
     """Open a PLTX file: a path, an http(s):// URL or s3://bucket/key."""
     return File(location)
+
+
+def compare(a, b, channels=None, start: float | None = None, end: float | None = None, changed=None) -> dict:
+    """Statistics of two recordings side by side, as `pltx compare --json` gives them.
+
+    a and b are open files or locations; start and end count from each file's own start. channels limits the names.
+    With changed=True only channels that changed by 10 percent or more are returned, largest change first, and
+    "possible" names those that slow noise can explain, or a fault in part of the run. A number sets another limit, and
+    0 returns every difference. Numbers have 6 significant digits; File.stats has all of them.
+    """
+    if changed is None or isinstance(changed, (bool, np.bool_)):
+        changed = 10.0 if changed else None
+    elif not 0 <= changed < float("inf"):
+        raise ValueError("changed must be a percentage of 0 or more")
+    names = [channels] if isinstance(channels, str) else [] if channels is None else [str(c) for c in channels]
+    if channels is not None and not names:
+        raise ValueError("channels is empty; leave it out to compare every channel")
+    files = [x if isinstance(x, File) else File(x) for x in (a, b)]
+    for f in files:
+        first, last = start or 0.0, f.duration if end is None else end  # duration refuses a closed file
+        if f.span is not None and not first <= last:
+            raise ValueError("the window is empty: start is after its end or after the end of a recording")
+    return json.loads(_pltxfile.compare(files[0]._f, files[1]._f, names, start, end, changed))
 
 
 def verify(location: str) -> dict:
