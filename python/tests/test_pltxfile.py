@@ -145,3 +145,24 @@ def test_second_review_python_behaviour(tmp_path):
     with pytest.raises(ValueError):
         f.read("x")
     assert "overview_levels" in pltxfile.verify(path)
+
+
+def test_meta_and_text_channels(tmp_path):
+    path = tmp_path / "m.pltx"
+    note = np.array([ord(c) for c in "çok iyi 🚗"] + [0], dtype=float)
+    with pltxfile.Writer(path, ["speed", {"name": "Notes", "text": True}],
+                         meta={"rig": "bench 2", "software": "fw 1.4"}) as w:
+        w.write("speed", np.arange(10.0), np.arange(10.0))
+        w.write("Notes", np.full(len(note), 3.0), note)
+    f = pltxfile.open(path)
+    assert f.meta == {"rig": "bench 2", "software": "fw 1.4"}
+    assert [c["text"] for c in f.channels] == [False, True]
+    t, v = f.read("Notes")
+    assert "".join(chr(int(x)) for x in v[:-1]) == "çok iyi 🚗" and (t == 3.0).all()
+    # Channel entries read back can be written again as they are.
+    copy = tmp_path / "copy.pltx"
+    with pltxfile.Writer(copy, f.channels, meta=f.meta) as w:
+        w.write("Notes", t, v)
+    assert pltxfile.open(copy).meta == f.meta
+    with pytest.raises(ValueError):
+        pltxfile.Writer(tmp_path / "bad.pltx", ["a"], meta={"rig": 2})

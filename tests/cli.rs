@@ -423,3 +423,113 @@ fn import_takes_units_from_headers() {
         (Some("single"), Some("bar"))
     );
 }
+
+/// A run with file information, two signals and a text channel holding two notes at the same time.
+fn run_file(offset: f64, result: &str) -> Vec<u8> {
+    use pltx::{Writer, WriterOptions};
+    let cat = serde_json::json!([
+        {"name": "speed", "unit": "km/h", "meta": {"rig": "bench 2", "result": result}},
+        {"name": "temp", "unit": "C"},
+        {"name": "Notes", "text": true},
+        {"name": "can0", "kind": "can"},
+    ]);
+    let mut w = Writer::new(vec![], cat.as_array().unwrap(), &WriterOptions::default()).unwrap();
+    let t: Vec<f64> = (0..100).map(|i| i as f64 / 10.0).collect();
+    let speed: Vec<f64> = (0..100).map(|i| offset + i as f64).collect();
+    w.push_many(0, &t, &speed).unwrap();
+    w.push_many(1, &t, &vec![20.0; 100]).unwrap();
+    let note: Vec<f64> = "hi\0ok\0".chars().map(|c| c as u32 as f64).collect();
+    w.push_many(2, &vec![5.0; note.len()], &note).unwrap();
+    w.finish().unwrap()
+}
+
+#[test]
+fn stats_without_channels_covers_every_signal() {
+    let p = temp("all-stats.pltx", &run_file(0.0, "pass"));
+    let v = json(&["stats", &p, "--json"]);
+    let names: Vec<&str> = v["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    // Text and CAN channels have no statistics of their own.
+    assert_eq!(names, ["speed", "temp"]);
+    assert_eq!(v["channels"][0]["max"], 99.0);
+    let (code, out, _) = run(&["stats", &p]);
+    assert_eq!(code, 0);
+    assert!(out.contains("speed") && out.contains("temp"), "{out}");
+    // A named text channel still works on request; a CAN channel does not.
+    assert_eq!(
+        json(&["stats", &p, "-c", "Notes", "--json"])["channels"][0]["count"],
+        6
+    );
+    assert_ne!(run(&["stats", &p, "-c", "can0"]).0, 0);
+}
+
+#[test]
+fn compare_puts_two_runs_side_by_side() {
+    let a = temp("cmp-a.pltx", &run_file(0.0, "pass"));
+    let (file, _) = sample(2, 100, 10.0, true);
+    let b = temp("cmp-b.pltx", &run_file(10.0, "fail"));
+    let other = temp("cmp-c.pltx", &file);
+    let v = json(&["compare", &a, &b, "--json"]);
+    assert_eq!(v["channels"][0]["name"], "speed");
+    assert_eq!(v["channels"][0]["mean_diff"], 10.0);
+    assert_eq!(v["channels"][1]["mean_diff"], 0.0);
+    assert_eq!(v["channels"].as_array().unwrap().len(), 2);
+    // Windows count from each file's own start.
+    let w = json(&["compare", &a, &b, "--from", "1", "--to", "2", "--json"]);
+    assert_eq!(w["channels"][0]["a"]["count"], 11);
+    assert_eq!(w["channels"][0]["b"]["min"], 20.0);
+    let v = json(&["compare", &a, &other, "--json"]);
+    assert_eq!(v["channels"].as_array().unwrap().len(), 0);
+    assert_eq!(v["only_a"], serde_json::json!(["speed", "temp"]));
+    assert_eq!(
+        v["only_b"],
+        serde_json::json!(["sine", "counter", "constant"])
+    );
+    let (code, out, _) = run(&["compare", &a, &b, "-c", "speed"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("mean b-a") && out.contains("10"), "{out}");
+    let (code, out, _) = run(&["compare", &a, &other]);
+    assert_eq!(code, 0);
+    assert!(out.contains("only in a: speed, temp"), "{out}");
+    assert_ne!(run(&["compare", &a, &b, "-c", "nothing"]).0, 0);
+}
+
+#[test]
+fn meta_and_text_marks_survive_info_cut_and_merge() {
+    let p = temp("meta.pltx", &run_file(0.0, "pass"));
+    let v = json(&["info", &p, "--json"]);
+    assert_eq!(
+        v["meta"],
+        serde_json::json!({"rig": "bench 2", "result": "pass"})
+    );
+    assert_eq!(v["channels"][2]["text"], true);
+    assert!(v["channels"][0].get("text").is_none());
+    let (_, out, _) = run(&["info", &p]);
+    assert!(
+        out.contains("result  pass") && out.contains("text"),
+        "{out}"
+    );
+    let dir = std::path::Path::new(&p).parent().unwrap().to_owned();
+    let path = |n: &str| dir.join(n).to_string_lossy().into_owned();
+    // Cutting away the first channel moves the file information to the new first entry.
+    let c = path("meta-cut.pltx");
+    json(&["cut", &p, "-c", "Notes", "-c", "temp", "-o", &c, "--json"]);
+    let v = json(&["info", &c, "--json"]);
+    assert_eq!(v["meta"]["rig"], "bench 2");
+    assert_eq!(v["channels"][0]["text"], true);
+    // Repeated times of the two notes come through in order.
+    assert_eq!(
+        csv(&["read", &p, "-c", "Notes"]),
+        csv(&["read", &c, "-c", "Notes"])
+    );
+    let m = path("meta-merge.pltx");
+    let q = temp("meta-2.pltx", &run_file(0.0, "fail"));
+    let (code, _, err) = run(&["merge", &p, &q, "-o", &m]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("\"result\" differs"), "{err}");
+    assert_eq!(json(&["info", &m, "--json"])["meta"]["result"], "pass");
+}

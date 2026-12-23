@@ -21,7 +21,7 @@ import numpy as np
 from . import _pltxfile
 
 __all__ = ["open", "File", "Writer", "verify", "finalize", "CAN_DTYPE"]
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 #: Layout of one CAN or CAN FD frame returned by File.read for CAN channels.
 #: flags: bit 0 transmit, 1 FD, 2 extended identifier, 3 BRS, 4 ESI. data holds
@@ -56,8 +56,14 @@ class File:
 
     @property
     def channels(self) -> list[dict]:
-        """Catalog entries: name, kind ("numeric" or "can"), unit, description, source, enum."""
+        """Catalog entries: name, kind ("numeric" or "can"), unit, description, source, enum, and text (True for
+        a text channel such as recording notes, whose samples are Unicode code points)."""
         return self._f.channels()
+
+    @property
+    def meta(self) -> dict[str, str]:
+        """Free-form information about the recording, such as test setup, software version or result."""
+        return dict(self._f.meta())
 
     @property
     def names(self) -> list[str]:
@@ -146,7 +152,8 @@ class Writer:
     """Write a new PLTX file.
 
     channels is a list of names (numeric channels) or dicts with "name" and optionally "unit",
-    "description", "source", "enum" and "kind" ("numeric" or "can").
+    "description", "source", "enum", "kind" ("numeric" or "can") and "text".
+    meta is a dict of strings stored with the recording, such as test setup, software version or result.
 
     Samples go to the file in segments; each ends with a commit, so a file cut short stays readable
     up to its last commit. Times must not decrease within a channel, and after a commit no channel
@@ -162,14 +169,19 @@ class Writer:
         created: float | None = None,
         segment_samples: int = 1 << 20,
         overwrite: bool = False,
+        meta: dict[str, str] | None = None,
     ):
         if isinstance(channels, (str, bytes, dict)):
             raise TypeError("channels must be a list of names or dicts")
-        # Entries from File.channels carry None and [] for absent fields; leave those out of the catalog.
+        # Entries from File.channels carry None, [] and text=False for absent fields; leave those out of the catalog.
         cat = [
-            {k: v for k, v in c.items() if v is not None and v != []} if isinstance(c, dict) else {"name": str(c)}
+            {k: v for k, v in c.items() if v is not None and v != [] and not (k == "text" and v is False)}
+            if isinstance(c, dict)
+            else {"name": str(c)}
             for c in channels
         ]
+        if meta and cat:
+            cat[0]["meta"] = dict(meta)
         self._kinds = {c["name"]: c.get("kind", "numeric") for c in cat}
         self._w = _pltxfile.Writer(str(path), json.dumps(cat), created, segment_samples, overwrite)
 

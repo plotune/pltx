@@ -410,6 +410,7 @@ fn start(channels: &[Value], opts: &WriterOptions) -> io::Result<(Vec<u8>, Vec<B
         channels.iter().all(Value::is_object),
         "catalog entries must be JSON objects",
     )?;
+    check_meta_and_text(channels, &parsed)?;
     let mut cat = channels.to_vec();
     for e in cat.iter_mut().skip(1) {
         e.as_object_mut().unwrap().remove("created");
@@ -438,6 +439,30 @@ fn start(channels: &[Value], opts: &WriterOptions) -> io::Result<(Vec<u8>, Vec<B
         })
         .collect();
     Ok((head, bufs))
+}
+
+/// FORMAT.md's `meta` (first entry, string values) and text-channel (`"text": true` on a plain numeric channel) rules.
+fn check_meta_and_text(channels: &[Value], parsed: &[crate::Channel]) -> io::Result<()> {
+    for (i, (e, c)) in channels.iter().zip(parsed).enumerate() {
+        if let Some(m) = e.get("meta") {
+            ensure(i == 0, "meta belongs on the first catalog entry")?;
+            let m = m
+                .as_object()
+                .ok_or_else(|| bad("meta must be a JSON object"))?;
+            for (k, v) in m {
+                ensure(!k.is_empty(), "meta keys must not be empty")?;
+                ensure(v.is_string(), "meta values must be strings")?;
+            }
+        }
+        if let Some(t) = e.get("text") {
+            ensure(*t == Value::Bool(true), "text must be true when present")?;
+            ensure(
+                c.kind == Kind::Numeric && c.labels.is_empty(),
+                "a text channel must be numeric and have no enum",
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// FORMAT.md's CAN data-frame profile: 29-bit IDs, known flag bits, canonical lengths.
