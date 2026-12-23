@@ -610,3 +610,55 @@ fn notes_are_added_edited_and_removed_safely() {
         levels.as_array().unwrap().len() + 1
     );
 }
+
+#[test]
+fn notes_in_place_refuses_a_damaged_file_and_keeps_empty_notes() {
+    use pltx::{Writer, WriterOptions};
+    let cat = serde_json::json!([{"name": "x"}, {"name": "Notes", "text": true}]);
+    let opts = WriterOptions {
+        segment_samples: 50,
+        ..Default::default()
+    };
+    let mut w = Writer::new(vec![], cat.as_array().unwrap(), &opts).unwrap();
+    for i in 0..150 {
+        w.push(0, i as f64, i as f64).unwrap();
+    }
+    // An empty note is allowed by the format and must not block later changes.
+    w.push_many(1, &[10.0, 10.0, 10.0], &[0.0, 104.0, 0.0])
+        .unwrap();
+    let bytes = w.finish().unwrap();
+    let p = temp("empty-note.pltx", &bytes);
+    let dir = std::path::Path::new(&p).parent().unwrap().to_owned();
+    json(&[
+        "notes",
+        "add",
+        &p,
+        "--at",
+        "20",
+        "new",
+        "--in-place",
+        "--json",
+    ]);
+    let v = json(&["notes", "list", &p, "--json"]);
+    let texts: Vec<&str> = v["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts, ["", "h", "new"]);
+    // Cut short inside its last block: replacing it would lose that data, so --in-place refuses; -o still works.
+    let full = std::fs::read(&p).unwrap();
+    let mut cut = full.clone();
+    cut.truncate(full.len() - 10);
+    let d = temp("damaged.pltx", &cut);
+    let (code, _, err) = run(&["notes", "add", &d, "--at", "1", "x", "--in-place"]);
+    assert_ne!(code, 0);
+    assert!(err.contains("finalize"), "{err}");
+    assert_eq!(std::fs::read(&d).unwrap(), cut);
+    let o = dir
+        .join("damaged-notes.pltx")
+        .to_string_lossy()
+        .into_owned();
+    json(&["notes", "add", &d, "--at", "1", "x", "-o", &o, "--json"]);
+}

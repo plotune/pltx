@@ -83,7 +83,8 @@ enum Cmd {
         #[arg(long)]
         scan: bool,
     },
-    /// Count, minimum, maximum and mean of numeric channels, from raw samples. Without -c: every numeric channel.
+    /// Count, minimum, maximum and mean of numeric channels, from raw samples. Without -c: every numeric channel except text
+    /// channels.
     Stats {
         file: String,
         #[arg(short, long)]
@@ -92,7 +93,7 @@ enum Cmd {
         window: Window,
     },
     /// Statistics of two recordings side by side, per channel name, with the difference of the means. --from and --to
-    /// count from each file's own start. Without -c: every numeric channel of either file.
+    /// count from each file's own start. Without -c: every numeric channel of either file, except text channels.
     Compare {
         a: String,
         b: String,
@@ -928,8 +929,13 @@ fn compare(ctx: &Ctx, files: [Opened; 2], names: &[String], w: &Window) -> Res<i
         order = names.to_vec();
     }
     let mut ranges = vec![];
-    for (_, r) in files {
-        ranges.push(window(r, w)?);
+    for (f, r) in files {
+        let shown = if f.contains("://") {
+            crate::remote::display_url(f)
+        } else {
+            f.clone()
+        };
+        ranges.push(window(r, w).map_err(|e| Fail(format!("{shown}: {}", e.0), e.1, e.2))?);
     }
     let mut rows_json = vec![];
     let mut only: [Vec<String>; 2] = [vec![], vec![]];

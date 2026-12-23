@@ -53,7 +53,7 @@ To build from source: `cargo build --release --features cli`, or `maturin build`
 ```sh
 pltx info run.pltx                                   # channels, units, time span
 pltx read run.pltx -c speed --from 10 --to 20        # CSV on stdout
-pltx stats run.pltx                                  # count, min, max, mean of every signal
+pltx stats run.pltx                                  # count, min, max, mean of every numeric signal
 pltx compare run-1.pltx run-2.pltx                   # two runs side by side, with the change in the mean
 pltx notes add run.pltx --at 42 "valve open" -o n.pltx  # notes; also list, edit, remove, --in-place
 pltx import data.csv -o data.pltx                    # from CSV; "speed [km/h]" headers give units
