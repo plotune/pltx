@@ -53,7 +53,7 @@ To build from source: `cargo build --release --features cli`, or `maturin build`
 ```sh
 pltx info run.pltx                                   # channels, units, time span
 pltx read run.pltx -c speed --from 10 --to 20        # CSV on stdout
-pltx stats run.pltx                                  # count, min, max, mean of every numeric signal
+pltx stats run.pltx                                  # count, min, max (and when), mean, std of every signal
 pltx compare run-1.pltx run-2.pltx                   # two runs side by side, with the change of every signal
 pltx compare run-1.pltx run-2.pltx --changed         # only signals that changed, largest change first
 pltx notes add run.pltx --at 42 "valve open" -o n.pltx  # notes; also list, edit, remove, --in-place
@@ -79,6 +79,7 @@ import numpy as np, pltxfile
 f = pltxfile.open("run.pltx")                 # or "s3://..." or "https://..."
 t, v = f.read("speed", start=10, end=20)      # numpy arrays; seconds from the start, both inclusive
 print(f.stats("speed"))
+pltxfile.compare("run-1.pltx", "run-2.pltx", changed=True)   # what changed, largest change first
 
 t = 1767225600.0 + np.arange(60_000) / 1000.0      # Unix seconds, 1 kHz
 with pltxfile.Writer("out.pltx", [{"name": "speed", "unit": "km/h"}, "gear"]) as w:

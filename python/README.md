@@ -9,7 +9,8 @@ import pltxfile
 f = pltxfile.open("run.pltx")
 print(f.names, f.duration)
 t, v = f.read("speed", start=10, end=20)   # seconds from the start, both inclusive
-print(f.stats("speed"))                     # count, min, max, mean from raw samples
+print(f.stats("speed"))                     # count, min, max, mean, std and when, from raw samples
+pltxfile.compare("run-1.pltx", "run-2.pltx", changed=True)   # what changed, largest first
 
 with pltxfile.Writer("copy.pltx", f.channels[:1]) as w:   # same name and unit
     w.write(f.names[0], t, v)

@@ -1,6 +1,7 @@
 //! The `pltx` command.
 
 mod change;
+mod compare;
 mod edit;
 mod export;
 mod notes;
@@ -9,6 +10,7 @@ mod time;
 use crate::remote::open_any;
 use crate::{Kind, Options, Reader, Source};
 use clap::{Parser, Subcommand};
+pub use compare::{compare_json, offset, Input};
 use serde_json::{json, Value};
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -84,8 +86,9 @@ enum Cmd {
         #[arg(long)]
         scan: bool,
     },
-    /// Count, minimum, maximum and mean of numeric channels, from raw samples. Without -c: every numeric channel except text
-    /// channels.
+    /// Count, minimum, maximum, mean and standard deviation of numeric channels, from raw samples, and the first times
+    /// of the minimum and maximum in seconds from the start of the recording. Without -c: every numeric channel except
+    /// text channels.
     Stats {
         file: String,
         #[arg(short, long)]
@@ -96,10 +99,14 @@ enum Cmd {
     /// Statistics of two recordings side by side, per channel name, with the difference of the means. --from and --to
     /// count from each file's own start. Without -c: every numeric channel of either file, except text channels.
     ///
-    /// `change` names what changed most and by how much, less what independent noise explains: mean, min, max or spread
+    /// `change` names what changed most and by how much, less what noise explains: mean, min, max or spread
     /// in percent of the larger standard deviation, samples per second, non-finite values, or the value of a constant
     /// channel. It says how unusual a change is for the channel, not how serious. Another frequency, a shift in time, or
-    /// a shift that is small against the signal's own swing does not show; slow drift can show without a fault.
+    /// a shift that is small against the signal's own swing does not show; a signal that needs a tenth of the recording
+    /// or more to change can show without a fault.
+    ///
+    /// A `?` marks a change that may be slow noise or a fault in a part of the run; --changed lists such channels by name
+    /// only.
     ///
     /// Numbers have 6 significant digits; `stats --json` has all of them.
     Compare {
@@ -358,7 +365,21 @@ fn dispatch(cmd: &Cmd, ctx: &Ctx, traffic: &std::cell::Cell<Option<crate::Traffi
         } => {
             let ra = open(a)?;
             let rb = open(b)?;
-            let out = compare(ctx, [(a, &ra), (b, &rb)], channel, window, *changed);
+            let input = |f: &String, r| {
+                let named = |e: Fail| Fail(format!("{}: {}", display(f), e.0), e.1, e.2);
+                let (from, to) = self::window(r, window).map_err(named)?;
+                Ok(Input::new(f, r, from, to))
+            };
+            let out = input(a, &ra)
+                .and_then(|x| Ok([x, input(b, &rb)?]))
+                .and_then(|files| compare::compare(files, channel, *changed))
+                .and_then(|c| {
+                    if ctx.json {
+                        return emit(&c.json());
+                    }
+                    c.print();
+                    Ok(0)
+                });
             traffic.set(add_traffic(ra.traffic(), rb.traffic()));
             return out;
         }
@@ -849,39 +870,77 @@ fn numeric_ids<S: Source>(r: &Reader<S>, names: &[String]) -> Res<Vec<usize>> {
         .collect()
 }
 
-fn channel_stats<S: Source>(r: &Reader<S>, id: usize, a: f64, b: f64) -> Res<crate::Stats> {
-    Ok(if a <= b {
-        crate::stats(r, id, a, b)?
-    } else {
-        crate::Stats {
-            count: 0,
-            non_finite: 0,
-            min: None,
-            max: None,
-            mean: None,
+/// Most channels read at the same time. Each makes several requests at once when the file is remote.
+const THREADS: usize = 8;
+
+/// `f(0)` to `f(n - 1)` in order, worked out on several processors. Stops at the first error.
+fn parallel<T: Send + Sync>(
+    n: usize,
+    f: impl Fn(usize) -> io::Result<T> + Sync,
+) -> io::Result<Vec<T>> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    let (next, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let slots: Vec<std::sync::OnceLock<io::Result<T>>> =
+        (0..n).map(|_| Default::default()).collect();
+    let work = || loop {
+        let k = next.fetch_add(1, Relaxed);
+        let Some(slot) = slots.get(k).filter(|_| !failed.load(Relaxed)) else {
+            break;
+        };
+        let result = f(k);
+        failed.fetch_or(result.is_err(), Relaxed);
+        let _ = slot.set(result);
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |p| p.get())
+        .min(n)
+        .min(THREADS);
+    std::thread::scope(|s| {
+        for _ in 1..threads {
+            s.spawn(work);
         }
-    })
+        work();
+    });
+    // Without an error every slot is filled; with one, those that were not started are left out before it is returned.
+    slots.into_iter().filter_map(|s| s.into_inner()).collect()
 }
 
-fn stats_json(s: &crate::Stats) -> Value {
+/// A file or URL as shown, without secrets.
+fn display(file: &str) -> String {
+    if file.contains("://") {
+        crate::remote::display_url(file)
+    } else {
+        file.to_owned()
+    }
+}
+
+fn stats_json<S: Source>(r: &Reader<S>, s: &crate::Stats) -> Value {
     json!({
         "count": s.count, "non_finite": s.non_finite,
-        "min": s.min.map(num), "max": s.max.map(num), "mean": s.mean.map(num),
+        "min": s.min.map(num), "max": s.max.map(num), "mean": s.mean.map(num), "std": s.std.map(num),
+        "min_at": compare::offset(r, s.min_at), "max_at": compare::offset(r, s.max_at),
     })
 }
 
 fn stats<S: Source>(ctx: &Ctx, r: &Reader<S>, names: &[String], w: &Window) -> Res<i32> {
     let (a, b) = window(r, w)?;
-    let mut list = vec![];
-    for id in numeric_ids(r, names)? {
-        let c = &r.channels()[id];
-        list.push((c.name.clone(), c.unit.clone(), channel_stats(r, id, a, b)?));
-    }
+    let ids = numeric_ids(r, names)?;
+    let all = parallel(ids.len(), |k| {
+        if a > b {
+            return Ok(crate::Stats::default());
+        }
+        crate::stats(r, ids[k], a, b)
+    })?;
+    let named = |(id, s): (&usize, crate::Stats)| {
+        let c = &r.channels()[*id];
+        (c.name.clone(), c.unit.clone(), s)
+    };
+    let list: Vec<_> = ids.iter().zip(all).map(named).collect();
     if ctx.json {
         return emit(&json!({
             "from": num(a), "to": num(b),
             "channels": list.iter().map(|(n, u, s)| {
-                let mut o = stats_json(s);
+                let mut o = stats_json(r, s);
                 o["name"] = json!(n);
                 o["unit"] = json!(u);
                 o
@@ -895,7 +954,15 @@ fn stats<S: Source>(ctx: &Ctx, r: &Reader<S>, names: &[String], w: &Window) -> R
         "min".into(),
         "max".into(),
         "mean".into(),
+        "std".into(),
+        "min at".into(),
+        "max at".into(),
     ]];
+    let seconds = |t| {
+        compare::offset(r, t)
+            .map(compare::micro)
+            .map_or("-".into(), |t| format!("{t} s"))
+    };
     for (n, u, s) in &list {
         rows.push(vec![
             n.clone(),
@@ -904,6 +971,9 @@ fn stats<S: Source>(ctx: &Ctx, r: &Reader<S>, names: &[String], w: &Window) -> R
             short(s.min),
             short(s.max),
             short(s.mean),
+            short(s.std),
+            seconds(s.min_at),
+            seconds(s.max_at),
         ]);
     }
     print!("{}", table(&rows, ""));
@@ -919,8 +989,6 @@ fn add_traffic(a: Option<crate::Traffic>, b: Option<crate::Traffic>) -> Option<c
         (x, y) => x.or(y),
     }
 }
-
-type Opened<'a> = (&'a String, &'a Reader<Box<dyn Source>>);
 
 fn percent(s: &str) -> Result<f64, String> {
     match s.trim_end_matches('%').parse::<f64>() {
@@ -955,246 +1023,6 @@ fn short(x: Option<f64>) -> String {
     } else {
         format!("{v:e}")
     }
-}
-
-fn compare(
-    ctx: &Ctx,
-    files: [Opened; 2],
-    names: &[String],
-    w: &Window,
-    changed: Option<f64>,
-) -> Res<i32> {
-    // (change in percent, change of the mean relative to its size, json, table row)
-    let mut entries: Vec<(f64, f64, Value, Vec<String>)> = vec![];
-    let mut hidden = 0usize;
-    let mut without_samples = 0usize;
-    // Channel names to compare, in the order of the first file, then names only the second file has.
-    let mut order: Vec<String> = vec![];
-    if names.is_empty() {
-        for (_, r) in files {
-            for id in numeric_ids(r, &[])? {
-                let n = &r.channels()[id].name;
-                if !order.contains(n) {
-                    order.push(n.clone());
-                }
-            }
-        }
-    } else {
-        order = names.to_vec();
-    }
-    let mut ranges = vec![];
-    for (f, r) in files {
-        let shown = if f.contains("://") {
-            crate::remote::display_url(f)
-        } else {
-            f.clone()
-        };
-        ranges.push(window(r, w).map_err(|e| Fail(format!("{shown}: {}", e.0), e.1, e.2))?);
-    }
-    let mut secs = [0.0; 2];
-    for (k, (_, r)) in files.iter().enumerate() {
-        if let Some((lo, hi)) = r.span() {
-            secs[k] = ranges[k].1.min(hi) - ranges[k].0.max(lo);
-        }
-    }
-    let mut only: [Vec<String>; 2] = [vec![], vec![]];
-    let mut rows = vec![vec![
-        "name".to_string(),
-        "unit".into(),
-        "count a".into(),
-        "count b".into(),
-        "min a".into(),
-        "min b".into(),
-        "max a".into(),
-        "max b".into(),
-        "mean a".into(),
-        "mean b".into(),
-        "std a".into(),
-        "std b".into(),
-        "mean b-a".into(),
-        "change".into(),
-    ]];
-    for n in &order {
-        let ids: Vec<Option<usize>> = files
-            .iter()
-            .map(|(_, r)| {
-                if names.is_empty() {
-                    r.find(n).filter(|&i| {
-                        r.channels()[i].kind == Kind::Numeric && !r.channels()[i].is_text()
-                    })
-                } else {
-                    channel(r, n).ok()
-                }
-            })
-            .collect();
-        let (ia, ib) = match (ids[0], ids[1]) {
-            (Some(x), Some(y)) => (x, y),
-            (None, None) => {
-                // An explicit name missing from both files: report it like the other commands do.
-                channel(files[0].1, n)?;
-                return fail(format!("no channel named {n:?} in either file"));
-            }
-            (x, _) => {
-                only[if x.is_some() { 0 } else { 1 }].push(n.clone());
-                continue;
-            }
-        };
-        let mut st = vec![];
-        let mut units = vec![];
-        for (k, ((_, r), id)) in files.iter().zip([ia, ib]).enumerate() {
-            if r.channels()[id].kind != Kind::Numeric {
-                return fail(format!(
-                    "{n:?} is a CAN channel; statistics need numeric channels"
-                ));
-            }
-            // A file without data has no window; reading an empty range gives empty statistics.
-            let (from, to) = ranges[k];
-            let (stats, std) = crate::analysis::stats_std(r, id, from, to.max(from))?;
-            st.push(change::Side {
-                stats,
-                std,
-                secs: secs[k],
-            });
-            units.push(r.channels()[id].unit.clone());
-        }
-        let diff = match (st[0].stats.mean, st[1].stats.mean) {
-            (Some(x), Some(y)) => Some(y - x),
-            _ => None,
-        };
-        let mut change = change::change(&st[0], &st[1]);
-        if units[0] != units[1] && change.percent == 0.0 {
-            change.what = "unit";
-        }
-        if let Some(least) = changed {
-            if st[0].stats.count + st[1].stats.count == 0 {
-                without_samples += 1;
-                continue;
-            }
-            if units[0] == units[1] && (!change.any || change.percent < least) {
-                hidden += 1;
-                continue;
-            }
-        }
-        let std = |s: &change::Side| s.stats.mean.map(|_| s.std);
-        let side = |x: &change::Side| {
-            let s = &x.stats;
-            json!({
-                "count": s.count, "non_finite": s.non_finite,
-                "min": s.min.map(round6), "max": s.max.map(round6), "mean": s.mean.map(round6),
-                "std": std(x).map(|v| num(round6(v))),
-            })
-        };
-        let mut o = json!({
-            "name": n, "unit": units[0], "a": side(&st[0]), "b": side(&st[1]),
-            "mean_diff": diff.map(|d| num(round6(d))), "changed": Some(change.what).filter(|w| !w.is_empty() && (change.percent > 0.0 || *w == "unit")),
-            "change_percent": num(round6(change.percent)),
-        });
-        let unit = if units[0] != units[1] {
-            o["unit_b"] = json!(units[1]);
-            format!(
-                "{} | {}",
-                units[0].clone().unwrap_or_default(),
-                units[1].clone().unwrap_or_default()
-            )
-        } else {
-            units[0].clone().unwrap_or_default()
-        };
-        let count = |s: &change::Side| match (s.stats.count, s.stats.non_finite) {
-            (all, 0) => all.to_string(),
-            (all, n) => format!("{all} ({n} non-finite)"),
-        };
-        let row = vec![
-            n.clone(),
-            unit,
-            count(&st[0]),
-            count(&st[1]),
-            short(st[0].stats.min),
-            short(st[1].stats.min),
-            short(st[0].stats.max),
-            short(st[1].stats.max),
-            short(st[0].stats.mean),
-            short(st[1].stats.mean),
-            short(std(&st[0])),
-            short(std(&st[1])),
-            short(diff),
-            match (change.what, change.percent) {
-                ("unit", _) => "unit".into(),
-                (_, 0.0) => "-".into(),
-                (what, p) if p.is_infinite() => what.into(),
-                (what, p) if p < 1.0 => format!("{what} <1%"),
-                (what, p) => format!("{what} {p:.0}%"),
-            },
-        ];
-        let level = |s: &change::Side| s.stats.mean.unwrap_or(0.0).abs();
-        let relative = diff.map_or(0.0, |d| d.abs() / level(&st[0]).max(level(&st[1])));
-        entries.push((change.percent, relative, o, row));
-    }
-    if changed.is_some() {
-        // Stable: equal changes keep the order of the file.
-        entries.sort_by(|x, y| (y.0.total_cmp(&x.0)).then(y.1.total_cmp(&x.1)));
-    }
-    let mut rows_json = vec![];
-    for (_, _, o, row) in entries {
-        rows_json.push(o);
-        rows.push(row);
-    }
-    let duration = |r: &Reader<Box<dyn Source>>| r.span().map(|s| s.1 - s.0);
-    if ctx.json {
-        let side = |k: usize| {
-            let (f, r) = files[k];
-            json!({
-                "file": if f.contains("://") { crate::remote::display_url(f) } else { f.clone() },
-                "duration": duration(r).map(num),
-                "from": num(ranges[k].0), "to": num(ranges[k].1),
-            })
-        };
-        let mut o = json!({
-            "a": side(0), "b": side(1),
-            "channels": rows_json,
-            "only_a": only[0], "only_b": only[1],
-        });
-        if changed.is_some() {
-            o["hidden"] = json!(hidden);
-            o["without_samples"] = json!(without_samples);
-        }
-        return emit(&o);
-    }
-    for (k, label) in ["a", "b"].iter().enumerate() {
-        let (f, r) = files[k];
-        let shown = if f.contains("://") {
-            crate::remote::display_url(f)
-        } else {
-            f.clone()
-        };
-        match duration(r) {
-            Some(d) => println!("{label}  {shown} ({d:.3} s)"),
-            None => println!("{label}  {shown} (no data yet)"),
-        }
-    }
-    println!();
-    if rows.len() > 1 {
-        print!("{}", table(&rows, ""));
-    } else if hidden + without_samples == 0 {
-        println!("no numeric channels in common");
-    }
-    if hidden > 0 {
-        let channels = if hidden == 1 { "channel" } else { "channels" };
-        match changed {
-            Some(p) if p > 0.0 => println!(
-                "not shown: {hidden} {channels} that changed by less than {p}% (--changed=0 shows every difference)"
-            ),
-            _ => println!("not shown: {hidden} {channels} with the same numbers"),
-        }
-    }
-    if without_samples > 0 {
-        println!("without samples in this window, in both files: {without_samples}");
-    }
-    for (k, label) in ["a", "b"].iter().enumerate() {
-        if !only[k].is_empty() {
-            println!("only in {label}: {}", only[k].join(", "));
-        }
-    }
-    Ok(0)
 }
 
 fn verify(ctx: &Ctx, rep: &crate::Report) -> Res<i32> {

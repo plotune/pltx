@@ -5,55 +5,96 @@ use crate::reader::{Kind, Reader};
 use crate::source::Source;
 use std::io;
 
-/// Statistics over raw samples. Non-finite values are counted but left out of min, max and mean.
-#[derive(Clone, Debug, PartialEq)]
+/// Statistics over raw samples. Non-finite values are counted but left out of the rest.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct Stats {
     pub count: u64,
     pub non_finite: u64,
     pub min: Option<f64>,
     pub max: Option<f64>,
     pub mean: Option<f64>,
+    /// Standard deviation of the samples (divided by their number, not by one less). Not finite when it overflows.
+    pub std: Option<f64>,
+    /// Time stored in the file of the first sample that has the minimum, and the maximum.
+    pub min_at: Option<f64>,
+    pub max_at: Option<f64>,
+}
+
+/// Count, sum and sum of squares of the samples in one stretch of time, as distances from the channel's first value.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Block {
+    pub n: f64,
+    pub sum: f64,
+    pub squares: f64,
+}
+
+/// Blocks of equal length from the start of the window, and the value their sums count from.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Blocks {
+    pub origin: f64,
+    pub list: Vec<Block>,
 }
 
 pub fn stats<S: Source>(r: &Reader<S>, id: usize, a: f64, b: f64) -> io::Result<Stats> {
-    Ok(stats_std(r, id, a, b)?.0)
+    Ok(stats_blocks(r, id, a, b, 0, 0.0)?.0)
 }
 
-/// `stats`, and the standard deviation of the finite samples: 0 without any, not finite when it overflows.
-pub(crate) fn stats_std<S: Source>(
+/// `stats`, with sums over `blocks` stretches of `secs` seconds from `a` on. Samples after the last stretch are in the
+/// statistics only.
+pub(crate) fn stats_blocks<S: Source>(
     r: &Reader<S>,
     id: usize,
     a: f64,
     b: f64,
-) -> io::Result<(Stats, f64)> {
+    blocks: usize,
+    secs: f64,
+) -> io::Result<(Stats, Blocks)> {
     ensure(
         r.channels().get(id).map(|c| c.kind) == Some(Kind::Numeric),
         "statistics need a numeric channel",
     )?;
     let (mut n, mut bad, mut sum, mut c, mut run) = (0u64, 0u64, 0f64, 0f64, 0f64);
-    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut lo, mut hi) = ((f64::INFINITY, 0.0), (f64::NEG_INFINITY, 0.0));
     let mut squares = 0f64;
+    let mut sums = Blocks {
+        origin: 0.0,
+        list: vec![Block::default(); blocks],
+    };
     r.pages(id, a, b, |p| {
-        for v in floats(&p.values) {
+        for (&t, v) in p.times.iter().zip(floats(&p.values)) {
             if !v.is_finite() {
                 bad += 1;
                 continue;
             }
+            if n == 0 {
+                sums.origin = v;
+            }
             n += 1;
-            lo = lo.min(v);
-            hi = hi.max(v);
+            if v < lo.0 {
+                lo = (v, t);
+            }
+            if v > hi.0 {
+                hi = (v, t);
+            }
             // Neumaier summation keeps the mean exact enough for long recordings; the running mean
             // takes over when the sum overflows (values near the f64 limit).
-            let t = sum + v;
+            let total = sum + v;
             c += if sum.abs() >= v.abs() {
-                (sum - t) + v
+                (sum - total) + v
             } else {
-                (v - t) + sum
+                (v - total) + sum
             };
-            sum = t;
+            sum = total;
             let d = v - run;
             run += d / n as f64;
             squares += d * (v - run);
+            if let Some(k) = sums.list.get_mut(((t - a) / secs) as usize) {
+                let d = v - sums.origin;
+                k.n += 1.0;
+                k.sum += d;
+                k.squares += d * d;
+            }
         }
         Ok(true)
     })?;
@@ -61,15 +102,18 @@ pub(crate) fn stats_std<S: Source>(
     let stats = Stats {
         count: n + bad,
         non_finite: bad,
-        min: some(lo),
-        max: some(hi),
+        min: some(lo.0),
+        max: some(hi.0),
         mean: some(if (sum + c).is_finite() {
             (sum + c) / n as f64
         } else {
             run
         }),
+        std: some((squares / n as f64).sqrt()),
+        min_at: some(lo.1),
+        max_at: some(hi.1),
     };
-    Ok((stats, (squares / n.max(1) as f64).sqrt()))
+    Ok((stats, sums))
 }
 
 /// One bin of an overview: the first, smallest, largest and last finite value whose time falls in [start, end).
@@ -231,4 +275,31 @@ pub fn overview<S: Source>(
         source: OverviewSource::Scan,
         bins: out.into_iter().flatten().collect(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{numeric_channel, Bytes, Writer, WriterOptions};
+
+    #[test]
+    fn blocks_hold_the_sums_of_their_time() {
+        let cat = [numeric_channel("v", None)];
+        let mut w = Writer::new(vec![], &cat, &WriterOptions::default()).unwrap();
+        // One value a second: 100, 101, ... 109.
+        for i in 0..10 {
+            w.push(0, i as f64, 100.0 + i as f64).unwrap();
+        }
+        let r = Reader::open(Bytes(w.finish().unwrap())).unwrap();
+        // From second 1: three blocks of 2 s, then samples that belong to no block.
+        let (s, blocks) = stats_blocks(&r, 0, 1.0, 9.0, 3, 2.0).unwrap();
+        assert_eq!((s.count, s.min_at, s.max_at), (9, Some(1.0), Some(9.0)));
+        assert_eq!(blocks.origin, 101.0);
+        let sums: Vec<_> = blocks
+            .list
+            .iter()
+            .map(|b| (b.n, b.sum, b.squares))
+            .collect();
+        assert_eq!(sums, [(2.0, 1.0, 1.0), (2.0, 5.0, 13.0), (2.0, 9.0, 41.0)]);
+    }
 }

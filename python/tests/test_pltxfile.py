@@ -28,6 +28,38 @@ def test_numeric_matches_conformance(name):
         assert np.array_equal(v, w[:, 1])
 
 
+def test_compare_and_stats(tmp_path):
+    t = np.arange(1000) / 100.0
+    rng = np.random.default_rng(1)
+    paths = []
+    for run in range(2):
+        temp, level = rng.normal(65, 1, 1000), rng.normal(5, 1, 1000)
+        if run:
+            temp += 4
+            level[700] = -40
+        paths.append(tmp_path / f"{run}.pltx")
+        with pltxfile.Writer(paths[-1], ["temp", "level", "same"], created=0.0) as w:
+            for name, v in (("temp", temp), ("level", level), ("same", np.ones(1000))):
+                w.write(name, 1000.0 + t, v)
+    s = pltxfile.open(paths[1]).stats("level")
+    assert (s["min"], s["min_at"]) == (-40, 7.0)
+    assert s["std"] == pytest.approx(np.std(level))
+    c = pltxfile.compare(paths[0], pltxfile.open(paths[1]), changed=True)
+    assert [(x["name"], x["changed"]) for x in c["channels"]] == [("level", "min"), ("temp", "mean")]
+    assert c["channels"][0]["b"]["min_at"] == 7.0 and c["hidden"] == 1
+    assert c["b"]["file"] == str(paths[1])
+    c = pltxfile.compare(paths[0], paths[1], "level", start=0, end=5)
+    assert c["channels"][0]["b"]["count"] == 501 and "hidden" not in c
+    assert len(pltxfile.compare(paths[0], paths[1], np.array(["temp", "same"]))["channels"]) == 2
+    for bad in (dict(changed=-1), dict(channels=["nothing"]), dict(channels=[]), dict(start=50), dict(start=5, end=1), dict(end=float("nan"))):
+        with pytest.raises(ValueError):
+            pltxfile.compare(paths[0], paths[1], **bad)
+    f = pltxfile.open(paths[0])
+    f.close()
+    with pytest.raises(ValueError, match="closed"):
+        pltxfile.compare(f, paths[1])
+
+
 def test_can_frames():
     f = pltxfile.open(CONF / "can.pltx")
     t, frames = f.read("bus")
