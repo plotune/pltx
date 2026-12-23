@@ -27,6 +27,11 @@ Notes for AI agents that read PLTX files with this tool, and for agents that cha
 - `info` shows the recording's `meta` (free-form strings such as test setup, software version or result; FORMAT.md)
   and marks text channels (`"text": true`, such as notes: one Unicode code point per sample, 0 ends a text). `stats`
   and `compare` leave text and CAN channels out unless named.
+- `notes list FILE` gives each note's index, time and text. `notes add FILE --at T TEXT`, `notes edit FILE INDEX
+  TEXT` and `notes remove FILE INDEX` need `-o NEW` (a new file) or `--in-place`. `--in-place` writes and verifies a
+  copy next to the file before it replaces it, so a failure leaves the file unchanged; never use it on a file a recorder
+  is still writing, and expect an incomplete tail to be dropped, as `cut` does. `add` makes a `Notes` text channel when
+  the file has none; with several text channels, choose one with `-c`.
 - `verify` checks every checksum, pointer and time order. A file that fails it may still be partly readable.
 - `finalize` changes the file in place. Use it only on a local copy that no recorder is writing. It also adds a
   1,024-bin overview to files that have none. If the tail it would drop still holds intact commits, the file is

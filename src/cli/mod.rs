@@ -2,6 +2,7 @@
 
 mod edit;
 mod export;
+mod notes;
 mod time;
 
 use crate::remote::open_any;
@@ -162,6 +163,12 @@ enum Cmd {
         /// Add no overview.
         #[arg(long)]
         no_overview: bool,
+    },
+    /// List, add, edit or remove the notes of a recording (its text channel). Changes go to a new file (-o) or replace
+    /// the file (--in-place).
+    Notes {
+        #[command(subcommand)]
+        action: notes::NotesCmd,
     },
     /// Combine files into one. Channels with the same name are joined in time order.
     Merge {
@@ -328,6 +335,7 @@ fn dispatch(cmd: &Cmd, ctx: &Ctx, traffic: &std::cell::Cell<Option<crate::Traffi
             output,
             no_overview,
         } => return edit::merge(ctx, files, output, !no_overview),
+        Cmd::Notes { action } => return notes::run(ctx, action),
         Cmd::Compare {
             a,
             b,

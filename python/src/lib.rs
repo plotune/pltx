@@ -109,6 +109,15 @@ impl File {
         self.r.meta()
     }
 
+    fn notes(&self, name: &str) -> PyResult<Vec<(f64, String)>> {
+        let id = self.id(name)?;
+        Ok(pltx::read_notes(&self.r, id)
+            .map_err(err)?
+            .into_iter()
+            .map(|n| (n.time, n.text))
+            .collect())
+    }
+
     /// Times and values of one channel as little-endian bytes: 8 per time, 8 per number or 72 per CAN frame.
     #[pyo3(signature = (name, start=None, end=None))]
     fn read_raw<'py>(

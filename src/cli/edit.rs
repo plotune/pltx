@@ -16,14 +16,14 @@ struct Series {
 /// Samples per segment when a command writes a whole file at once.
 const CHUNK: usize = 1 << 20;
 
-fn widths(catalog: &[Value]) -> Res<Vec<usize>> {
+pub(super) fn widths(catalog: &[Value]) -> Res<Vec<usize>> {
     Ok(crate::parse_catalog(catalog)?
         .iter()
         .map(|c| if c.kind == Kind::Can { CAN_WIDTH } else { 8 })
         .collect())
 }
 
-fn push(
+pub(super) fn push(
     w: &mut Writer<impl std::io::Write>,
     id: usize,
     width: usize,
@@ -135,7 +135,7 @@ fn place_meta(catalog: &mut [Value], meta: Option<Value>) {
     }
 }
 
-fn writer(
+pub(super) fn writer(
     out: &Path,
     catalog: &[Value],
     created: Option<f64>,

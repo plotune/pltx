@@ -65,6 +65,18 @@ class File:
         """Free-form information about the recording, such as test setup, software version or result."""
         return dict(self._f.meta())
 
+    def notes(self, channel: str | None = None) -> list[tuple[float, str]]:
+        """(time, text) of each note in a text channel, in file order. channel defaults to the file's only
+        text channel; a file without one has no notes."""
+        if channel is None:
+            texts = [c["name"] for c in self._f.channels() if c["text"]]
+            if not texts:
+                return []
+            if len(texts) > 1:
+                raise ValueError(f"the file has several text channels ({', '.join(texts)}); choose one")
+            channel = texts[0]
+        return self._f.notes(channel)
+
     @property
     def names(self) -> list[str]:
         return [c["name"] for c in self._f.channels()]
@@ -192,6 +204,14 @@ class Writer:
         if t.shape != v.shape or t.ndim != 1:
             raise ValueError("times and values must be one-dimensional and of equal length")
         self._w.write(name, t.tobytes(), v.tobytes())
+
+    def write_note(self, name: str, time: float, text: str) -> None:
+        """Append one note to a text channel (an entry with "text": True): its code points and a closing 0,
+        all at time."""
+        if not text or "\0" in text:
+            raise ValueError("a note must not be empty or contain U+0000")
+        values = [float(ord(c)) for c in text] + [0.0]
+        self.write(name, [float(time)] * len(values), values)
 
     def write_can(self, name: str, times, frames) -> None:
         """Append CAN frames: frames is a structured array of CAN_DTYPE, one per time."""
