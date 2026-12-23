@@ -133,6 +133,30 @@ fn place_meta(catalog: &mut [Value], meta: Option<Value>) {
     if let (Some(m), Some(first)) = (meta, catalog.first_mut()) {
         first["meta"] = m;
     }
+    tidy(catalog);
+}
+
+/// Bring a catalog copied from an existing file within what the writer accepts, the way FORMAT.md tells readers to
+/// treat it: `meta` keeps its string values under non-empty keys, and a `text` field that is not a valid mark goes.
+pub(super) fn tidy(catalog: &mut [Value]) {
+    for (i, e) in catalog.iter_mut().enumerate() {
+        let Some(o) = e.as_object_mut() else { continue };
+        if i > 0 {
+            o.remove("meta");
+        }
+        if let Some(m) = o.get_mut("meta") {
+            match m.as_object_mut() {
+                Some(m) => m.retain(|k, v| !k.is_empty() && v.is_string()),
+                None => {
+                    o.remove("meta");
+                }
+            }
+        }
+        let numeric = o.get("kind").is_none_or(|k| k == "numeric");
+        if o.get("text") != Some(&Value::Bool(true)) || !numeric || o.contains_key("enum") {
+            o.remove("text");
+        }
+    }
 }
 
 pub(super) fn writer(
@@ -573,4 +597,27 @@ pub fn merge(ctx: &Ctx, inputs: &[String], out: &Path, overview: bool) -> Res<i3
     let code = done(ctx, wr, out, catalog.len(), total, overview)?;
     guard.keep();
     Ok(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tidy;
+    use serde_json::json;
+
+    #[test]
+    fn tidy_keeps_what_the_format_lets_readers_use() {
+        let mut c = vec![
+            json!({"name": "a", "meta": {"rig": "b2", "run": 3, "": "x"}}),
+            json!({"name": "b", "meta": {"x": "y"}, "text": false}),
+            json!({"name": "c", "text": true, "enum": [[0, "x"]]}),
+            json!({"name": "d", "kind": "can", "text": true}),
+            json!({"name": "e", "text": true, "other": 1}),
+        ];
+        tidy(&mut c);
+        assert_eq!(c[0], json!({"name": "a", "meta": {"rig": "b2"}}));
+        assert_eq!(c[1], json!({"name": "b"}));
+        assert_eq!(c[2], json!({"name": "c", "enum": [[0, "x"]]}));
+        assert_eq!(c[3], json!({"name": "d", "kind": "can"}));
+        assert_eq!(c[4], json!({"name": "e", "text": true, "other": 1}));
+    }
 }

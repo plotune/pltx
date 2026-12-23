@@ -3,7 +3,7 @@
 use super::{channel, fail, num, open, time, Ctx, Output, Res};
 use crate::{finalize_with, notes, FinalizeOptions, LocalFile, Reader, Source};
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Where a changed file goes: a new file, or the file that was read.
 #[derive(clap::Args, Clone)]
@@ -235,8 +235,16 @@ fn rewrite(
         return fail("notes can only be changed in a local file");
     }
     let r = open(file)?;
+    if target.in_place && r.ignored_tail() > 0 {
+        return fail(format!(
+            "{file} ends with {} bytes after its last usable commit, which replacing it would lose; write the notes \
+             to a new file with -o, or run `pltx finalize` on the file first",
+            r.ignored_tail()
+        ));
+    }
     let found = text_channel(&r, name)?;
     let mut catalog: Vec<Value> = r.channels().iter().map(|c| c.json.clone()).collect();
+    super::edit::tidy(&mut catalog);
     let (id, mut list) = match found {
         Some(id) => (id, notes::read_notes(&r, id)?),
         None if may_create => {
@@ -255,11 +263,23 @@ fn rewrite(
     let mut t = vec![];
     let mut v = vec![];
     for n in &list {
-        let s = notes::encode_note(&n.text)?;
+        // Existing texts are written back as read, empty ones included; only new text is checked.
+        let s: Vec<f64> = n
+            .text
+            .chars()
+            .map(|c| c as u32 as f64)
+            .chain([0.0])
+            .collect();
         t.extend(std::iter::repeat_n(n.time, s.len()));
         v.extend(s);
     }
-    let src = Path::new(file);
+    // Replace the file a link points to, not the link.
+    let src = if target.in_place {
+        std::fs::canonicalize(file)?
+    } else {
+        PathBuf::from(file)
+    };
+    let src = src.as_path();
     let out = match (&target.output, target.in_place) {
         (Some(o), _) => o.clone(),
         _ => {
@@ -326,6 +346,7 @@ fn rewrite(
     }
     drop(r);
     let shown = if target.in_place {
+        std::fs::set_permissions(&out, std::fs::metadata(src)?.permissions())?;
         std::fs::rename(&out, src)?;
         src.to_path_buf()
     } else {

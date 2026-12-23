@@ -17,10 +17,10 @@ pub fn read_notes<S: Source>(r: &Reader<S>, id: usize) -> io::Result<Vec<Note>> 
         .channels()
         .get(id)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no such channel"))?;
-    if c.kind != Kind::Numeric {
+    if c.kind != Kind::Numeric || !c.is_text() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "a text channel is numeric",
+            format!("{:?} is not a text channel", c.name),
         ));
     }
     let Some((a, b)) = r.span() else {
