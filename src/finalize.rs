@@ -9,6 +9,12 @@ use std::fs::OpenOptions;
 use std::io::{self, Seek, Write};
 use std::path::Path;
 
+/// An overview level is stored when the channel's own pages and index entries take at least this many times its size:
+/// otherwise it mostly repeats samples that are quick to read directly. It is also stored when it is at most this
+/// fraction of the channel's equal share of the file. That adds next to nothing, and saves remote readers a request or
+/// more per segment for a slow channel in a long recording.
+const OVERVIEW_GAIN: u64 = 8;
+
 /// What [`finalize`] did or, with `dry_run`, would do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Finalized {
@@ -19,7 +25,7 @@ pub struct Finalized {
     pub segments: u64,
     /// A compressed directory copy (DIR3) was added. It lets remote readers skip one request per segment.
     pub directory_copy: bool,
-    /// Overview levels added (one per channel and bin count).
+    /// Overview levels added: at most one per channel and bin count, none where it would save too little.
     pub overview_levels: u64,
     pub size: u64,
 }
@@ -30,7 +36,7 @@ pub struct FinalizeOptions {
     /// Report what would change without writing.
     pub dry_run: bool,
     /// Bin counts of the overview levels to add to files that have none: 1,024, 4,096 or 16,384 each. Empty for
-    /// no overview.
+    /// no overview. A level that would save a reader too little for its size is left out.
     pub overview: Vec<usize>,
     /// Drop the tail even when it holds intact commit blocks that the reader could not use (a damaged file).
     pub force: bool,
@@ -165,7 +171,7 @@ pub fn finalize_with(path: impl AsRef<Path>, opts: &FinalizeOptions) -> io::Resu
         },
     }
     if done && ovr.is_none() {
-        // Nothing to add after all (no finite numeric samples).
+        // Nothing to add after all (no channel gains enough from an overview).
         return Ok(Finalized {
             already: true,
             dropped: 0,
@@ -221,7 +227,7 @@ fn intact_blocks<S: Source>(r: &Reader<S>, a: u64, b: u64) -> io::Result<u64> {
     Ok(n)
 }
 
-/// Overview levels for every numeric channel with finite samples: the level blocks (to be written at `base`) and
+/// Overview levels for the numeric channels that gain enough from one: the level blocks (to be written at `base`) and
 /// the OVR3 index content.
 fn overview_blocks<S: Source>(
     r: &Reader<S>,
@@ -233,6 +239,7 @@ fn overview_blocks<S: Source>(
     let Some((lo, hi)) = r.span() else {
         return Ok((index, blocks));
     };
+    let share = base / r.channels().len().max(1) as u64;
     for (id, c) in r.channels().iter().enumerate() {
         if c.kind != Kind::Numeric {
             continue;
@@ -249,6 +256,8 @@ fn overview_blocks<S: Source>(
             }
             Ok(true)
         })?;
+        let (bytes, pages) = r.stored_size(id, lo, hi)?;
+        let stored = bytes + 44 * pages; // each page also has a 44-byte index entry
         for (b, &n) in acc.into_iter().zip(bins) {
             let (t, v) = b.finish();
             if t.is_empty() {
@@ -261,6 +270,9 @@ fn overview_blocks<S: Source>(
             c.extend(te);
             c.extend(encode::values(&v));
             let block = make_block(&c);
+            if block.len() as u64 * OVERVIEW_GAIN > stored.max(share) {
+                continue;
+            }
             index.extend((id as u32).to_le_bytes());
             index.extend((n as u32).to_le_bytes());
             index.extend((base + blocks.len() as u64).to_le_bytes());

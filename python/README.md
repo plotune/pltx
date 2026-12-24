@@ -17,7 +17,8 @@ with pltxfile.Writer("copy.pltx", f.channels[:1]) as w:   # same name and unit
 ```
 
 `Writer` never replaces an existing file unless you pass `overwrite=True`. Always close it, or use a `with` block:
-`close()` writes the samples still buffered, the root index and a 1,024-bin overview. `File` also works in a `with`
+`close()` writes the samples still buffered, the root index and a 1,024-bin overview for the channels that gain from
+one. `File` also works in a `with`
 block. Arrays returned by `read` are ordinary writable numpy arrays.
 
 `f.meta` is the recording's free-form information (strings such as test setup, software version or result); write it

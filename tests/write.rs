@@ -146,6 +146,74 @@ fn finalize_adds_an_overview() {
     }
 }
 
+/// One fast channel (1 kHz, 100 s) and `slow` channels with one sample every `step` ms, finalized with `bins`. Returns
+/// the reader and the (channel, bins) of the stored levels.
+fn with_slow_channels(
+    slow: usize,
+    step: usize,
+    segment_samples: usize,
+    bins: &[usize],
+) -> (Reader<Bytes>, Vec<(usize, usize)>) {
+    let channels: Vec<_> = (0..=slow)
+        .map(|i| numeric_channel(&format!("c{i}"), None))
+        .collect();
+    let opts = WriterOptions {
+        segment_samples,
+        ..Default::default()
+    };
+    let mut w = Writer::new(vec![], &channels, &opts).unwrap();
+    for i in 0..100_000usize {
+        let t = T0 + i as f64 / 1000.0;
+        w.push(0, t, (i as f64 * 0.7).sin()).unwrap();
+        if i % step == 0 {
+            for c in 1..=slow {
+                w.push(c, t, (i as f64 * 0.3 + c as f64).cos()).unwrap();
+            }
+        }
+    }
+    let path = std::env::temp_dir().join(format!(
+        "pltx-gain-{}-{slow}-{step}-{segment_samples}-{}.pltx",
+        std::process::id(),
+        bins.len()
+    ));
+    std::fs::write(&path, w.finish().unwrap()).unwrap();
+    let opts = pltx::FinalizeOptions {
+        overview: bins.to_vec(),
+        ..Default::default()
+    };
+    pltx::finalize_with(&path, &opts).unwrap();
+    let done = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(verify(Bytes(done.clone())).ok());
+    let r = Reader::open(Bytes(done)).unwrap();
+    let levels = r.overview_levels().unwrap();
+    let ids = levels.iter().map(|l| (l.channel, l.bins)).collect();
+    (r, ids)
+}
+
+#[test]
+fn an_overview_is_stored_only_where_it_saves_enough() {
+    // 30 channels of 2,000 samples in one segment: their levels would repeat nearly every sample.
+    let (r, ids) = with_slow_channels(30, 50, 1 << 20, &[1024]);
+    assert_eq!(ids, [(0, 1024)]);
+    let (lo, hi) = r.span().unwrap();
+    assert!(pltx::overview(&r, 1, lo, hi, 256, false).unwrap().is_none());
+    let scan = pltx::overview(&r, 1, lo, hi, 256, true).unwrap().unwrap();
+    assert_eq!(scan.source, pltx::OverviewSource::Scan);
+    assert_eq!(scan.bins.len(), 256);
+    // At 20,000 samples a level is between a quarter and an eighth of its channel, so it is left out as well.
+    let (_, ids) = with_slow_channels(5, 5, 1 << 20, &[1024]);
+    assert_eq!(ids, [(0, 1024)]);
+    // Each bin count is judged on its own.
+    let (_, ids) = with_slow_channels(5, 5, 1 << 20, &[1024, 16384]);
+    assert_eq!(ids, [(0, 1024)]);
+    // A slow channel spread over many segments costs a remote reader requests for each one. Its level is negligible
+    // next to the fast channel, so it is kept.
+    let (r, ids) = with_slow_channels(1, 100, 10_000, &[1024]);
+    assert!(r.segments().len() >= 10);
+    assert_eq!(ids, [(0, 1024), (1, 1024)]);
+}
+
 #[test]
 fn writer_refuses_bad_input() {
     let ch = [numeric_channel("a", None), can_channel("c")];

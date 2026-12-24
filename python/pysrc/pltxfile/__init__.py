@@ -186,7 +186,8 @@ def verify(location: str) -> dict:
 def finalize(path, dry_run: bool = False, overview=(1024,), force: bool = False) -> dict:
     """Drop an incomplete tail, add the root index and overview levels to a local file.
 
-    overview lists bin counts (1024, 4096 or 16384); pass () for none. Never use on a file still being written.
+    overview lists bin counts (1024, 4096 or 16384); pass () for none. Channels that would gain too little
+    from an overview get none. Never use on a file still being written.
     A tail that holds intact commits means the file is damaged; it is kept (an error is raised) unless force is true.
     """
     return _pltxfile.finalize(str(path), dry_run, list(overview), force)
@@ -206,8 +207,8 @@ class Writer:
     Samples go to the file in segments; each ends with a commit, so a file cut short stays readable
     up to its last commit. Times must not decrease within a channel, and after a commit no channel
     may go back before the latest committed time. close() writes the root index and, by default,
-    a 1,024-bin overview; using the writer in a with block closes it. An existing file is not replaced
-    unless overwrite is true.
+    a 1,024-bin overview for the channels that gain from one; using the writer in a with block closes it.
+    An existing file is not replaced unless overwrite is true.
     """
 
     def __init__(

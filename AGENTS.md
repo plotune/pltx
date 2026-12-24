@@ -59,7 +59,8 @@ Notes for AI agents that read PLTX files with this tool, and for agents that cha
   the file has none; with several text channels, choose one with `-c`.
 - `verify` checks every checksum, pointer and time order. A file that fails it may still be partly readable.
 - `finalize` changes the file in place. Use it only on a local copy that no recorder is writing. It also adds a
-  1,024-bin overview to files that have none. If the tail it would drop still holds intact commits, the file is
+  1,024-bin overview to files that have none, for the channels that gain enough from it: it is left out where
+  it is more than an eighth of the channel's own size and not negligible for the file. If the tail it would drop still holds intact commits, the file is
   damaged: it stops and says so. Report that; use `--force` only when told to.
 - `import`, `cut`, `merge`, `export` and `read -o` write a new local file, refuse to replace an existing one, and
   remove their output again when they fail. `merge` keeps every

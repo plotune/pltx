@@ -28,7 +28,8 @@ whole file, from disk or from object storage.
 - **Cheap to read remotely.** A finished file ends with a root index. Reading 10 seconds from the middle of an hour-long
   recording over HTTP ranges (S3, R2, any web server) takes 4 requests and about 340 KB ([benchmarks](BENCHMARKS.md)).
 - **Plots instantly.** An optional overview stores the first, minimum, maximum and last value per time bin, so a viewer
-  can draw a whole recording from one small read.
+  can draw a whole recording from one small read. Channels that
+  would gain too little from it, such as those of a short recording, get none.
 - **Small on embedded devices.** The C writer needs no `malloc` and no compression library: about 8 KB of state and
   4 KB of code.
 - **Checked end to end.** The catalog, every page, index and commit carries a CRC32, and `pltx verify` checks all of
