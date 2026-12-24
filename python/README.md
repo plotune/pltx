@@ -25,6 +25,12 @@ with `Writer(..., meta={"rig": "bench 2"})`. A channel entry with `"text": True`
 scalar value per sample, all with the note's time, and 0 ends a note. `f.notes()` returns `(time, text)` pairs and
 `Writer.write_note(name, time, text)` appends one; `pltx notes` adds, edits or removes notes in an existing file.
 
+`Writer(..., tolerance_percent=0.1)` makes noisy recordings much smaller: each value may change by at most 0.1% of the
+usual range of its channel nearby. The limit is 1. Channels of whole numbers, text, `enum` and CAN channels stay exact. The file
+records the percentage (`f.tolerance_percent`; None means exact), and every reader opens it as before. Leave it out to
+keep every value exact. A copy made with `Writer(path, f.channels)` keeps the percentage, and rounding it again is
+refused.
+
 ## Record CAN with python-can
 
 Frames from any [python-can](https://python-can.readthedocs.io) interface go into a CAN channel as a structured

@@ -151,6 +151,14 @@ fn revision_error(h: &[u8]) -> io::Error {
     ))
 }
 
+/// The `tolerance_percent` of a catalog entry. Anything but a positive number does not count.
+pub(crate) fn tolerance_mark(entry: &Value) -> Option<f64> {
+    entry
+        .get("tolerance_percent")?
+        .as_f64()
+        .filter(|p| *p > 0.0 && p.is_finite())
+}
+
 /// Check the catalog rules of the format and turn it into channels.
 pub fn parse_catalog(cat: &[Value]) -> io::Result<Vec<Channel>> {
     ensure(cat.len() <= 65535, "catalog has more than 65,535 channels")?;
@@ -540,6 +548,10 @@ impl<S: Source> Reader<S> {
     /// Creation time in Unix seconds, if the recorder stored it.
     pub fn created(&self) -> Option<f64> {
         self.channels.first()?.json.get("created")?.as_f64()
+    }
+    /// The percentage the values were rounded with (FORMAT.md, `tolerance_percent`), or None for exact values.
+    pub fn tolerance_percent(&self) -> Option<f64> {
+        tolerance_mark(&self.channels.first()?.json)
     }
     /// The `meta` object of the first catalog entry: free-form information about the recording. Only string values
     /// are returned; others are ignored, as FORMAT.md asks.

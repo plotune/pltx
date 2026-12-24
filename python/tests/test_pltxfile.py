@@ -213,3 +213,38 @@ def test_notes_command_changes_a_copy_or_the_file(tmp_path):
     assert pltxfile.open(out).notes() == [(2.0, "start")]
     subprocess.run(pltx + ["notes", "edit", str(out), "0", "başla", "--in-place"], check=True)
     assert pltxfile.open(out).notes() == [(2.0, "başla")]
+
+
+def test_tolerance_percent(tmp_path):
+    rng = np.random.default_rng(1)
+    t = np.arange(5000) / 1000
+    v = 65 + rng.uniform(0, 1, t.size)
+    sizes = {}
+    for p in (None, 0.1, 1):
+        path = tmp_path / f"{p}.pltx"
+        with pltxfile.Writer(path, ["temp"], tolerance_percent=p) as w:
+            w.write("temp", t, v)
+        with pltxfile.open(path) as f:
+            assert f.tolerance_percent == p
+            assert np.abs(f.read("temp")[1] - v).max() <= (p or 0) / 100
+        sizes[p] = path.stat().st_size
+    assert sizes[1] < sizes[0.1] < sizes[None]
+    for bad in ("0.1%", "0.1", True):
+        with pytest.raises(TypeError):
+            pltxfile.Writer(tmp_path / "bad.pltx", ["temp"], tolerance_percent=bad)
+    for bad in (0, -1, 1.5, float("nan")):
+        with pytest.raises(ValueError):
+            pltxfile.Writer(tmp_path / "bad.pltx", ["temp"], tolerance_percent=bad)
+    assert not (tmp_path / "bad.pltx").exists()
+    # A copy keeps the mark in any channel order, and rounded values are not rounded again.
+    two = tmp_path / "two.pltx"
+    with pltxfile.Writer(two, ["temp", "b"], tolerance_percent=0.1) as w:
+        w.write("temp", t, v)
+    channels = pltxfile.open(two).channels
+    copy = tmp_path / "copy.pltx"
+    with pltxfile.Writer(copy, channels[::-1]) as w:
+        w.write("temp", t, v)
+    assert pltxfile.open(copy).tolerance_percent == 0.1
+    with pytest.raises(ValueError, match="already rounded"):
+        pltxfile.Writer(tmp_path / "bad.pltx", channels, tolerance_percent=1)
+    assert not (tmp_path / "bad.pltx").exists()

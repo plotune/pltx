@@ -59,6 +59,7 @@ pltx compare run-1.pltx run-2.pltx --changed         # only signals that changed
 pltx notes add run.pltx --at 42 "valve open" -o n.pltx  # notes; also list, edit, remove, --in-place
 pltx import data.csv -o data.pltx                    # from CSV; "speed [km/h]" headers give units
 pltx export run.pltx --all -o run.parquet            # to CSV or Parquet
+pltx cut run.pltx --tolerance-percent 0.1 -o s.pltx  # smaller: rounding values by at most 0.1% of the nearby range
 ```
 
 Files on S3, Cloudflare R2 or MinIO open the same way; only the bytes needed are fetched:

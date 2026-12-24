@@ -166,6 +166,10 @@ enum Cmd {
         /// Channel name for a file with a single value column or CAN frames (default: the file name).
         #[arg(long)]
         name: Option<String>,
+        /// Make the file smaller by rounding: each value changes by at most this percentage (above 0, at most 1) of the
+        /// usual range of its channel nearby. Channels of whole numbers stay exact. Without it every value stays exact.
+        #[arg(long, value_name = "PERCENT", value_parser = tolerance)]
+        tolerance_percent: Option<f64>,
         /// Add no overview.
         #[arg(long)]
         no_overview: bool,
@@ -180,6 +184,10 @@ enum Cmd {
         window: Window,
         #[arg(short, long)]
         output: PathBuf,
+        /// Make the file smaller by rounding: each value changes by at most this percentage (above 0, at most 1) of the
+        /// usual range of its channel nearby. Channels of whole numbers stay exact. Without it every value stays exact.
+        #[arg(long, value_name = "PERCENT", value_parser = tolerance)]
+        tolerance_percent: Option<f64>,
         /// Add no overview.
         #[arg(long)]
         no_overview: bool,
@@ -196,6 +204,10 @@ enum Cmd {
         files: Vec<String>,
         #[arg(short, long)]
         output: PathBuf,
+        /// Make the file smaller by rounding: each value changes by at most this percentage (above 0, at most 1) of the
+        /// usual range of its channel nearby. Channels of whole numbers stay exact. Without it every value stays exact.
+        #[arg(long, value_name = "PERCENT", value_parser = tolerance)]
+        tolerance_percent: Option<f64>,
         /// Add no overview.
         #[arg(long)]
         no_overview: bool,
@@ -348,13 +360,24 @@ fn dispatch(cmd: &Cmd, ctx: &Ctx, traffic: &std::cell::Cell<Option<crate::Traffi
             input,
             output,
             name,
+            tolerance_percent,
             no_overview,
-        } => return edit::import(ctx, input, name.as_deref(), output, !no_overview),
+        } => {
+            return edit::import(
+                ctx,
+                input,
+                name.as_deref(),
+                output,
+                *tolerance_percent,
+                !no_overview,
+            )
+        }
         Cmd::Merge {
             files,
             output,
+            tolerance_percent,
             no_overview,
-        } => return edit::merge(ctx, files, output, !no_overview),
+        } => return edit::merge(ctx, files, output, *tolerance_percent, !no_overview),
         Cmd::Notes { action } => return notes::run(ctx, action),
         Cmd::Compare {
             a,
@@ -432,9 +455,18 @@ fn dispatch(cmd: &Cmd, ctx: &Ctx, traffic: &std::cell::Cell<Option<crate::Traffi
             channel,
             window,
             output,
+            tolerance_percent,
             no_overview,
             ..
-        } => edit::cut(ctx, &r, channel, window, output, !no_overview),
+        } => edit::cut(
+            ctx,
+            &r,
+            channel,
+            window,
+            output,
+            *tolerance_percent,
+            !no_overview,
+        ),
         _ => unreachable!(),
     };
     traffic.set(r.traffic());
@@ -594,6 +626,7 @@ fn info<S: Source>(ctx: &Ctx, r: &Reader<S>, file: &str, counts: bool) -> Res<i3
             "duration": span.map(|s| num(s.1 - s.0)),
             "start_iso": span.filter(|s| time::looks_unix(s.0)).map(|s| time::iso(s.0)),
             "created": r.created(),
+            "tolerance_percent": r.tolerance_percent(),
             "meta": r.meta().into_iter().map(|(k, v)| (k, Value::String(v))).collect::<serde_json::Map<String, Value>>(),
             "segments": r.segments().len(),
             "directory_copy": r.has_directory_copy(),
@@ -646,6 +679,12 @@ fn info<S: Source>(ctx: &Ctx, r: &Reader<S>, file: &str, counts: bool) -> Res<i3
         }
         None => o += "span      no data yet\n",
     }
+    o += &match r.tolerance_percent() {
+        Some(p) => {
+            format!("values    rounded, tolerance {p}% of each channel's usual range nearby\n")
+        }
+        None => "values    exact\n".into(),
+    };
     let meta = r.meta();
     if !meta.is_empty() {
         o += "meta\n";
@@ -994,6 +1033,13 @@ fn percent(s: &str) -> Result<f64, String> {
     match s.trim_end_matches('%').parse::<f64>() {
         Ok(p) if p >= 0.0 && p.is_finite() => Ok(p),
         _ => Err("expected a percentage of 0 or more".into()),
+    }
+}
+
+fn tolerance(s: &str) -> Result<f64, String> {
+    match s.parse::<f64>() {
+        Ok(p) if p > 0.0 && p <= 1.0 => Ok(p),
+        _ => Err("expected a number above 0 and at most 1, such as 0.1 for 0.1%".into()),
     }
 }
 

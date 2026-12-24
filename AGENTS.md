@@ -64,6 +64,10 @@ Notes for AI agents that read PLTX files with this tool, and for agents that cha
 - `import`, `cut`, `merge`, `export` and `read -o` write a new local file, refuse to replace an existing one, and
   remove their output again when they fail. `merge` keeps every
   sample of every input, so samples present in two inputs appear twice; `cut` the inputs first if they overlap.
+- `import`, `cut` and `merge` take `--tolerance-percent P` (above 0, at most 1): values are rounded by at most P% of
+  the usual range of their channel nearby, which makes noisy recordings much smaller. Channels of whole numbers stay exact. Use it
+  only when asked to: the original values cannot be recovered. `info` shows it (`tolerance_percent`; null means exact),
+  `cut`, `merge` and `notes` keep it, and a rounded file cannot be rounded again.
 - `import` takes units from column headers such as `speed [km/h]` or `speed (km/h)`, or from a fourth `unit` column
   in the `channel,time,value` layout; descriptions are not carried. The catalog of a file made by `cut` or `merge`
   keeps everything; `meta` stays on the first entry, and `merge` keeps the first file's value when two differ.

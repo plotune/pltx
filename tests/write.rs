@@ -32,6 +32,7 @@ fn sample(segment_samples: usize) -> (Vec<u8>, Vec<(Vec<f64>, Vec<f64>)>) {
         created: Some(T0),
         segment_samples,
         hint: true,
+        ..Default::default()
     };
     let mut w = Writer::new(vec![], &channels, &opts).unwrap();
     let mut want = vec![(vec![], vec![]); 3];
@@ -422,4 +423,87 @@ fn writer_checks_meta_and_text_marks() {
     assert!(!ok(
         json!([{"name": "n", "text": true, "enum": [[0, "x"]]}])
     ));
+}
+
+#[test]
+fn tolerance_percent_rounds_within_its_limit_and_is_recorded() {
+    use pltx::serde_json::json;
+    let channels = [
+        numeric_channel("temp", None),
+        numeric_channel("count", None),
+        json!({"name": "state", "enum": [[0.5, "half"]]}),
+        json!({"name": "note", "text": true}),
+        can_channel("can0"),
+    ];
+    let n = 5000;
+    let noise = |i: usize| ((i as u64 * 2654435761) % 10007) as f64 / 10007.0;
+    let t: Vec<f64> = (0..n).map(|i| T0 + i as f64 / 1000.0).collect();
+    let temp: Vec<f64> = (0..n).map(|i| 65.0 + noise(i)).collect();
+    let count: Vec<f64> = (0..n).map(|i| 1e6 + i as f64).collect();
+    let state: Vec<f64> = (0..n).map(|i| noise(i / 100)).collect();
+    let file = |tolerance_percent| {
+        let opts = WriterOptions {
+            tolerance_percent,
+            ..Default::default()
+        };
+        let mut w = Writer::new(vec![], &channels, &opts)?;
+        w.push_many(0, &t, &temp)?;
+        w.push_many(1, &t, &count)?;
+        w.push_many(2, &t, &state)?;
+        w.push_many(3, &[T0; 3], &[0.1, 0.77, 0.0])?;
+        w.push_can(4, T0, &frame(3))?;
+        w.finish()
+    };
+    let read = |f: &[u8], id| {
+        let r = Reader::open(Bytes(f.to_vec())).unwrap();
+        r.read(id, T0, T0 + 10.0).unwrap()
+    };
+    let exact = file(None).unwrap();
+    let small = file(Some(0.1)).unwrap();
+    let r = Reader::open(Bytes(exact.clone())).unwrap();
+    assert_eq!(r.tolerance_percent(), None);
+    assert!(r.channels()[0].json.get("tolerance_percent").is_none());
+    assert_eq!(read(&exact, 0).1, temp);
+    let r = Reader::open(Bytes(small.clone())).unwrap();
+    assert_eq!(r.tolerance_percent(), Some(0.1));
+    assert!(verify(Bytes(small.clone())).ok());
+    assert!(small.len() < exact.len() * 2 / 3);
+    let (times, v) = read(&small, 0);
+    assert_eq!(times, t);
+    assert!(v != temp && v.iter().zip(&temp).all(|(a, b)| (a - b).abs() <= 0.001));
+    assert_eq!(read(&small, 1).1, count);
+    assert_eq!(read(&small, 2).1, state);
+    assert_eq!(read(&small, 3).1, [0.1, 0.77, 0.0]);
+    for bad in [0.0, -0.1, 1.01, f64::NAN, f64::INFINITY] {
+        assert!(file(Some(bad)).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn rounded_values_are_not_rounded_again() {
+    use pltx::serde_json::json;
+    let marked = |mark: serde_json::Value, tolerance_percent| {
+        let c = [
+            json!({"name": "a", "tolerance_percent": mark}),
+            numeric_channel("b", None),
+        ];
+        let opts = WriterOptions {
+            tolerance_percent,
+            ..Default::default()
+        };
+        Writer::new(vec![], &c, &opts).and_then(|w| w.finish())
+    };
+    // A copied catalog keeps its mark, and the writer then rounds nothing.
+    let f = marked(0.5.into(), None).unwrap();
+    assert_eq!(
+        Reader::open(Bytes(f)).unwrap().tolerance_percent(),
+        Some(0.5)
+    );
+    assert!(marked(0.5.into(), Some(0.1)).is_err());
+    assert!(marked("0.5%".into(), None).is_err() && marked((-1).into(), None).is_err());
+    let second = [
+        numeric_channel("a", None),
+        json!({"name": "b", "tolerance_percent": 0.1}),
+    ];
+    assert!(Writer::new(vec![], &second, &WriterOptions::default()).is_err());
 }
