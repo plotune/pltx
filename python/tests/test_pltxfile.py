@@ -107,8 +107,8 @@ def test_command_is_installed():
 
 def test_writer_round_trip(tmp_path):
     path = tmp_path / "w.pltx"
-    t = 1767225600.0 + np.arange(5000) / 100.0
-    speed = np.sin(np.arange(5000) * 0.01) * 50
+    t = 1767225600.0 + np.arange(50_000) / 100.0
+    speed = np.sin(np.arange(50_000) * 0.01) * 50
     frames = np.zeros(10, dtype=pltxfile.CAN_DTYPE)
     frames["id"] = np.arange(10) + 0x100
     frames["len"] = 3
@@ -116,7 +116,7 @@ def test_writer_round_trip(tmp_path):
     with pltxfile.Writer(path, [{"name": "speed", "unit": "km/h"}, "gear", {"name": "can0", "kind": "can"}],
                          created=1767225600.0, segment_samples=1000) as w:
         w.write("speed", t, speed)
-        w.write("gear", t[::100], np.arange(50) % 6)
+        w.write("gear", t[::100], np.arange(500) % 6)
         w.write_can("can0", t[:10], frames)
     f = pltxfile.open(path)
     assert f.finalized

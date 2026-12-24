@@ -880,15 +880,20 @@ impl<S: Source> Reader<S> {
 
     /// Stored page bytes of channel `id` that a read of [a, b] would fetch.
     pub fn page_bytes(&self, id: usize, a: f64, b: f64) -> io::Result<u64> {
-        let mut total = 0u64;
+        Ok(self.stored_size(id, a, b)?.0)
+    }
+
+    /// Stored page bytes and number of pages of channel `id` that a read of [a, b] would fetch.
+    pub(crate) fn stored_size(&self, id: usize, a: f64, b: f64) -> io::Result<(u64, u64)> {
+        let (mut bytes, mut pages) = (0, 0);
         self.entries_in(id, a, b, None, |list| {
-            total += list
-                .iter()
-                .map(|(g, n)| (g[*n].t.1 + g[*n].v.1) as u64)
-                .sum::<u64>();
+            for (g, n) in list {
+                bytes += (g[n].t.1 + g[n].v.1) as u64;
+                pages += 1;
+            }
             Ok(true)
         })?;
-        Ok(total)
+        Ok((bytes, pages))
     }
 
     /// Stored overview levels (OVR3), if the file has an overview index.

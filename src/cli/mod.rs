@@ -146,7 +146,8 @@ enum Cmd {
         /// Report what would change without writing.
         #[arg(long)]
         dry_run: bool,
-        /// Overview bins per channel: 1024, 4096 or 16384. Repeat for several levels.
+        /// Overview bins per channel: 1024, 4096 or 16384. Repeat for several levels. Channels that would gain
+        /// too little from an overview get none.
         #[arg(long, default_values_t = [1024])]
         bins: Vec<usize>,
         /// Add no overview.
@@ -1107,6 +1108,7 @@ fn finalize(
     if file.to_string_lossy().contains("://") {
         return fail("finalize works on local files only; download the file first");
     }
+    let wanted = !bins.is_empty();
     let f = crate::finalize_with(
         file,
         &crate::FinalizeOptions {
@@ -1141,6 +1143,14 @@ fn finalize(
         if f.overview_levels > 0 {
             println!("added {} overview levels", f.overview_levels);
         }
+    }
+    if wanted
+        && f.overview_levels == 0
+        && Reader::open(crate::LocalFile::open(file)?)?
+            .overview_ref()
+            .is_none()
+    {
+        println!("no overview: no channel would gain enough from one");
     }
     Ok(0)
 }

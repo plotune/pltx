@@ -221,7 +221,13 @@ fn import_reads_what_export_writes() {
     csv(&["export", &p, "--all", "-o", &all]);
     let out = path("imp-num.pltx");
     let v = json(&["import", &all, "-o", &out, "--json"]);
-    assert_eq!(v["overview_levels"], 3);
+    // Too short to gain from an overview.
+    assert_eq!(v["overview_levels"], 0);
+    let (_, out_text, _) = run(&["finalize", &out]);
+    assert!(
+        out_text.contains("no channel would gain enough"),
+        "{out_text}"
+    );
     let can = path("imp-can.csv");
     csv(&["export", &p, "-c", "can0", "-o", &can]);
     let out_can = path("imp-can.pltx");
@@ -287,7 +293,7 @@ fn cut_and_merge_rebuild_the_original() {
 
 #[test]
 fn finalize_reports_overview_levels() {
-    let (file, _) = sample(2, 500, 100.0, true);
+    let (file, _) = sample(4, 50_000, 100.0, true);
     let p = temp("ovr-levels.pltx", &file);
     let v = json(&["finalize", &p, "--bins", "1024", "--bins", "4096", "--json"]);
     assert_eq!(v["overview_levels"], 6);
@@ -341,7 +347,7 @@ fn usage_errors_and_odd_times_keep_the_json_promise() {
 
 #[test]
 fn finalize_after_stray_bytes_keeps_the_overview() {
-    let (file, _) = sample(1, 500, 100.0, true);
+    let (file, _) = sample(4, 10_000, 100.0, true);
     let p = temp("stray.pltx", &file);
     json(&["finalize", &p, "--json"]);
     let mut done = std::fs::read(&p).unwrap();
@@ -873,7 +879,7 @@ fn notes_are_added_edited_and_removed_safely() {
         .to_string_lossy()
         .ends_with(".tmp")));
     // A file without notes gets a Notes channel; a finalized file keeps its overview.
-    let (file, _) = sample(2, 100, 10.0, true);
+    let (file, _) = sample(4, 10_000, 10.0, true);
     let s = temp("notes-s.pltx", &file);
     json(&["finalize", &s, "--json"]);
     let levels = json(&["info", &s, "--json"])["overview_levels"].clone();
