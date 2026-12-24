@@ -293,7 +293,7 @@ fn rewrite(
     };
     let guard = Output::claim(&out)?;
     let widths = super::edit::widths(&catalog)?;
-    let mut wr = super::edit::writer(&out, &catalog, r.created())?;
+    let mut wr = super::edit::writer(&out, &catalog, r.created(), None)?;
     let segs = r.segments();
     if segs.is_empty() && !t.is_empty() {
         return fail("the file holds no data, so a note has no time to belong to");

@@ -139,6 +139,39 @@ pub(crate) fn times(t: &[f64]) -> Vec<u8> {
     ])
 }
 
+/// Round the values of a page so that none changes by more than `percent` of the page's usual range: the range without
+/// the smallest and the largest 2% of the samples (at least one each), so a stray spike does not coarsen its
+/// neighbours. The step is a power of two, which leaves the low mantissa bytes zero for the Z codec; a decimal step
+/// would fill them. A page of whole numbers and values that are not finite stay as they are.
+pub(crate) fn round_page(v: &mut [f64], percent: f64) {
+    let mut s: Vec<f64> = v.iter().copied().filter(|x| x.is_finite()).collect();
+    if s.iter().all(|x| x.fract() == 0.0) {
+        return;
+    }
+    let n = s.len();
+    if n < 3 {
+        return;
+    }
+    let cut = n.div_ceil(50);
+    let lo = *s.select_nth_unstable_by(cut, f64::total_cmp).1;
+    let hi = *s.select_nth_unstable_by(n - 1 - cut, f64::total_cmp).1;
+    // The largest power of two of at most twice the allowed change.
+    let widest = (hi - lo) * (percent / 100.0) * 2.0;
+    if !widest.is_normal() {
+        return;
+    }
+    let step = f64::from_bits(widest.to_bits() & (0x7ff << 52));
+    // Values from here on have no bits below the step.
+    let whole = step * (1u64 << 52) as f64;
+    for x in v.iter_mut().filter(|x| x.abs() < whole) {
+        // Adding zero turns a negative zero into a plain one.
+        let r = (*x / step).round_ties_even() * step + 0.0;
+        if r.is_finite() {
+            *x = r;
+        }
+    }
+}
+
 /// Bit-packed integers (I), when every value round-trips through i32 and the span fits 16 bits.
 fn packed(v: &[f64]) -> Option<Vec<u8>> {
     let mut ints = Vec::with_capacity(v.len());
@@ -274,6 +307,60 @@ mod tests {
             assert_eq!(unzip(&f, 1 << 24).unwrap(), d);
         }
         assert!(zstd_frame(&data).len() < data.len() / 4);
+    }
+
+    #[test]
+    fn rounding_keeps_its_promise() {
+        let noise = |i: usize| ((i as u64 * 2654435761) % 10007) as f64 / 10007.0 - 0.5;
+        let clean: Vec<f64> = (0..2048)
+            .map(|i| 65.0 + (i as f64 / 300.0).sin() + 0.05 * noise(i))
+            .collect();
+        for (percent, limit) in [(0.1, 0.002), (1.0, 0.02)] {
+            let mut v = clean.clone();
+            round_page(&mut v, percent);
+            let worst = v.iter().zip(&clean).map(|(a, b)| (a - b).abs());
+            let worst = worst.fold(0.0, f64::max);
+            assert!(worst > 0.0 && worst <= limit * 1.05, "{percent}: {worst}");
+            assert!(values(&v).len() * 2 < values(&clean).len());
+            // One stray spike must not coarsen the other values.
+            let mut spiked = clean.clone();
+            spiked[1000] = 6553.5;
+            round_page(&mut spiked, percent);
+            assert!((spiked[999] - clean[999]).abs() <= limit * 1.05);
+        }
+        // Whole numbers, constants, values that are not finite and extreme ranges.
+        let same = |v: &[f64]| {
+            let mut r = v.to_vec();
+            round_page(&mut r, 1.0);
+            assert!(r.iter().zip(v).all(|(a, b)| a.to_bits() == b.to_bits()));
+        };
+        same(&(0..2048).map(|i| 12345678.0 + i as f64).collect::<Vec<_>>());
+        same(&[0.1; 100]);
+        same(&[0.3]);
+        same(&[]);
+        same(&[f64::NAN, f64::INFINITY]);
+        same(&[-1.7e308, 0.5, 1.7e308]);
+        same(&[5e-324, 0.0, 1e-323]);
+        same(&[0.3, 6553.5]);
+        same(&[0.3, 0.3, 6553.5]);
+        // A spike in a short page, as a logger that commits often writes them.
+        let mut v = [1.003, 1.013, 1.023, 1.033, 1.043, 1.053, 1e6];
+        let was = v;
+        round_page(&mut v, 1.0);
+        assert!(v.iter().zip(&was).all(|(a, b)| (a - b).abs() <= 0.0005));
+        // Rounding up at the end of the number range must not give infinity.
+        let mut v: Vec<f64> = (0..100).map(|i| i as f64 / 99.0 * f64::MAX).collect();
+        v[1] = 0.5;
+        round_page(&mut v, 1.0);
+        assert!(v.iter().all(|x| x.is_finite()));
+        let mut v = clean;
+        v[7] = f64::NAN;
+        v[8] = f64::NEG_INFINITY;
+        v[9] = 1e300;
+        let before = v[10];
+        round_page(&mut v, 1.0);
+        assert!(v[7].is_nan() && v[8] == f64::NEG_INFINITY && v[9] == 1e300);
+        assert!(v[10] != before && (v[10] - before).abs() < 0.03);
     }
 
     #[test]

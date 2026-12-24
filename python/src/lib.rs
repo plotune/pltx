@@ -64,7 +64,7 @@ impl File {
 
     fn channels<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let list = PyList::empty(py);
-        for c in self.r.channels() {
+        for (i, c) in self.r.channels().iter().enumerate() {
             let d = PyDict::new(py);
             d.set_item("name", &c.name)?;
             d.set_item(
@@ -86,6 +86,10 @@ impl File {
                     .map(|(v, s)| (*v, s.clone()))
                     .collect::<Vec<_>>(),
             )?;
+            // Kept in copies made from this list, so that rounded values are not taken for exact ones.
+            if let (0, Some(p)) = (i, self.r.tolerance_percent()) {
+                d.set_item("tolerance_percent", p)?;
+            }
             list.append(d)?;
         }
         Ok(list)
@@ -105,6 +109,10 @@ impl File {
 
     fn created(&self) -> Option<f64> {
         self.r.created()
+    }
+
+    fn tolerance_percent(&self) -> Option<f64> {
+        self.r.tolerance_percent()
     }
 
     fn meta(&self) -> Vec<(String, String)> {
@@ -320,13 +328,14 @@ fn floats(b: &[u8]) -> Vec<f64> {
 impl Writer {
     /// `catalog` is a JSON array of channel objects.
     #[new]
-    #[pyo3(signature = (path, catalog, created=None, segment_samples=1 << 20, overwrite=false))]
+    #[pyo3(signature = (path, catalog, created=None, segment_samples=1 << 20, overwrite=false, tolerance_percent=None))]
     fn new(
         path: std::path::PathBuf,
         catalog: &str,
         created: Option<f64>,
         segment_samples: usize,
         overwrite: bool,
+        tolerance_percent: Option<f64>,
     ) -> PyResult<Self> {
         let cat: Vec<serde_json::Value> =
             serde_json::from_str(catalog).map_err(|e| PyValueError::new_err(e.to_string()))?;
@@ -339,6 +348,7 @@ impl Writer {
             created,
             segment_samples,
             hint: true,
+            tolerance_percent,
         };
         let w = if overwrite {
             pltx::Writer::create(&path, &cat, &opts)

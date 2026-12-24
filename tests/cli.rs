@@ -951,3 +951,100 @@ fn notes_in_place_refuses_a_damaged_file_and_keeps_empty_notes() {
         .into_owned();
     json(&["notes", "add", &d, "--at", "1", "x", "-o", &o, "--json"]);
 }
+
+#[test]
+fn tolerance_percent_in_import_cut_merge_and_info() {
+    let path = |n: &str| {
+        let p = temp(n, b"");
+        std::fs::remove_file(&p).unwrap();
+        p
+    };
+    let mut csv = String::from("time,temp,count\n");
+    for i in 0..4000u64 {
+        let noise = ((i * 2654435761) % 10007) as f64 / 10007.0;
+        csv += &format!("{},{},{i}\n", i as f64 / 100.0, 65.0 + noise);
+    }
+    let input = temp("tolerance.csv", csv.as_bytes());
+    let exact = path("tolerance-exact.pltx");
+    let small = path("tolerance-small.pltx");
+    json(&["import", &input, "-o", &exact, "--json"]);
+    json(&[
+        "import",
+        &input,
+        "-o",
+        &small,
+        "--tolerance-percent",
+        "0.1",
+        "--json",
+    ]);
+    let info = |f: &str| json(&["info", f, "--json"])["tolerance_percent"].clone();
+    assert!(info(&exact).is_null());
+    assert_eq!(info(&small), 0.1);
+    assert!(run(&["info", &exact]).1.contains("values    exact"));
+    assert!(run(&["info", &small]).1.contains("tolerance 0.1%"));
+    let size = |f: &str| std::fs::metadata(f).unwrap().len();
+    assert!(size(&small) < size(&exact));
+
+    // cut rounds an exact file, and keeps the mark of a rounded one even without its first channel.
+    let cut = path("tolerance-cut.pltx");
+    json(&[
+        "cut",
+        &exact,
+        "-o",
+        &cut,
+        "--tolerance-percent",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(info(&cut), 1.0);
+    let part = path("tolerance-part.pltx");
+    json(&["cut", &small, "-c", "count", "-o", &part, "--json"]);
+    assert_eq!(info(&part), 0.1);
+    // merge records the largest value and rounds exact files.
+    let both = path("tolerance-both.pltx");
+    json(&["merge", &small, &cut, &exact, "-o", &both, "--json"]);
+    assert_eq!(info(&both), 1.0);
+    let merged = path("tolerance-merged.pltx");
+    json(&[
+        "merge",
+        &exact,
+        &exact,
+        "-o",
+        &merged,
+        "--tolerance-percent",
+        "0.1",
+        "--json",
+    ]);
+    assert_eq!(info(&merged), 0.1);
+    // Notes keep the mark and the values.
+    let noted = path("tolerance-noted.pltx");
+    json(&[
+        "notes", "add", &small, "--at", "1", "x", "-o", &noted, "--json",
+    ]);
+    assert_eq!(info(&noted), 0.1);
+    let values = |f: &str| run(&["read", f, "-c", "temp"]).1;
+    assert_eq!(values(&noted), values(&small));
+
+    // A second rounding is refused and leaves no file; so are values that are not a number in range.
+    let again = path("tolerance-again.pltx");
+    for args in [
+        vec!["cut", &small, "-o", &again, "--tolerance-percent", "1"],
+        vec![
+            "merge",
+            &exact,
+            &small,
+            "-o",
+            &again,
+            "--tolerance-percent",
+            "1",
+        ],
+    ] {
+        let (code, _, err) = run(&args);
+        assert!(code == 1 && err.contains("already rounded"), "{err}");
+        assert!(!std::path::Path::new(&again).exists());
+    }
+    for bad in ["0", "0.1%", "2", "nan", "x"] {
+        let (code, ..) = run(&["cut", &exact, "-o", &again, "--tolerance-percent", bad]);
+        assert_eq!(code, 2, "{bad}");
+    }
+}

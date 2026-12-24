@@ -21,7 +21,7 @@ import numpy as np
 from . import _pltxfile
 
 __all__ = ["open", "File", "Writer", "compare", "verify", "finalize", "CAN_DTYPE"]
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 #: Layout of one CAN or CAN FD frame returned by File.read for CAN channels.
 #: flags: bit 0 transmit, 1 FD, 2 extended identifier, 3 BRS, 4 ESI. data holds
@@ -57,13 +57,19 @@ class File:
     @property
     def channels(self) -> list[dict]:
         """Catalog entries: name, kind ("numeric" or "can"), unit, description, source, enum, and text (True for
-        a text channel such as recording notes, whose samples are Unicode code points)."""
+        a text channel such as recording notes, whose samples are Unicode code points). In a rounded file the first
+        entry also has tolerance_percent, so that a Writer given this list keeps it."""
         return self._f.channels()
 
     @property
     def meta(self) -> dict[str, str]:
         """Free-form information about the recording, such as test setup, software version or result."""
         return dict(self._f.meta())
+
+    @property
+    def tolerance_percent(self) -> float | None:
+        """The percentage the values were rounded with (see Writer), or None when they are exact."""
+        return self._f.tolerance_percent()
 
     def notes(self, channel: str | None = None) -> list[tuple[float, str]]:
         """(time, text) of each note in a text channel, in file order. channel defaults to the file's only
@@ -193,6 +199,10 @@ class Writer:
     "description", "source", "enum", "kind" ("numeric" or "can") and "text".
     meta is a dict of strings stored with the recording, such as test setup, software version or result.
 
+    tolerance_percent makes the file smaller by rounding: 0.1 lets each value change by at most 0.1% of the usual
+    range of its channel nearby. It must be a number above 0 and at most 1. Channels of whole numbers, text, "enum"
+    and CAN channels stay exact. The file records the percentage. None (the default) keeps every value exact.
+
     Samples go to the file in segments; each ends with a commit, so a file cut short stays readable
     up to its last commit. Times must not decrease within a channel, and after a commit no channel
     may go back before the latest committed time. close() writes the root index and, by default,
@@ -208,9 +218,12 @@ class Writer:
         segment_samples: int = 1 << 20,
         overwrite: bool = False,
         meta: dict[str, str] | None = None,
+        tolerance_percent: float | None = None,
     ):
         if isinstance(channels, (str, bytes, dict)):
             raise TypeError("channels must be a list of names or dicts")
+        if isinstance(tolerance_percent, (str, bytes, bool, np.bool_)):
+            raise TypeError("tolerance_percent must be a number, such as 0.1 for 0.1%")
         # Entries from File.channels carry None, [] and text=False for absent fields; leave those out of the catalog.
         cat = [
             {k: v for k, v in c.items() if v is not None and v != [] and not (k == "text" and v is False)}
@@ -218,10 +231,14 @@ class Writer:
             else {"name": str(c)}
             for c in channels
         ]
+        # The mark of values that were rounded before belongs on the first entry, whatever the order of the channels.
+        marks = [c.pop("tolerance_percent") for c in cat if "tolerance_percent" in c]
+        if marks:
+            cat[0]["tolerance_percent"] = max(marks)
         if meta and cat:
             cat[0]["meta"] = dict(meta)
         self._kinds = {c["name"]: c.get("kind", "numeric") for c in cat}
-        self._w = _pltxfile.Writer(str(path), json.dumps(cat), created, segment_samples, overwrite)
+        self._w = _pltxfile.Writer(str(path), json.dumps(cat), created, segment_samples, overwrite, tolerance_percent)
 
     def write(self, name: str, times, values) -> None:
         """Append samples to a numeric channel. times and values are sequences or arrays of equal length."""

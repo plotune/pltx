@@ -123,26 +123,40 @@ fn write_all(w: &mut Writer<impl std::io::Write>, widths: &[usize], series: &[Se
     Ok(total)
 }
 
-/// Put the recording's `meta` on the first entry, where FORMAT.md keeps it, and nowhere else.
-fn place_meta(catalog: &mut [Value], meta: Option<Value>) {
+/// Put the recording's `meta` and `tolerance_percent` on the first entry, where FORMAT.md keeps them, and nowhere else.
+fn place_first(catalog: &mut [Value], meta: Option<Value>, tolerance: Option<f64>) {
     for e in catalog.iter_mut() {
         if let Some(o) = e.as_object_mut() {
             o.remove("meta");
+            o.remove("tolerance_percent");
         }
     }
-    if let (Some(m), Some(first)) = (meta, catalog.first_mut()) {
-        first["meta"] = m;
+    if let Some(first) = catalog.first_mut() {
+        if let Some(m) = meta {
+            first["meta"] = m;
+        }
+        if let Some(p) = tolerance {
+            first["tolerance_percent"] = json!(p);
+        }
     }
     tidy(catalog);
 }
 
 /// Bring a catalog copied from an existing file within what the writer accepts, the way FORMAT.md tells readers to
-/// treat it: `meta` keeps its string values under non-empty keys, and a `text` field that is not a valid mark goes.
+/// treat it: `meta` keeps its string values under non-empty keys, and a `text` or `tolerance_percent` field that is not
+/// a valid mark goes.
 pub(super) fn tidy(catalog: &mut [Value]) {
     for (i, e) in catalog.iter_mut().enumerate() {
         let Some(o) = e.as_object_mut() else { continue };
         if i > 0 {
             o.remove("meta");
+        }
+        if i > 0
+            || !o
+                .get("tolerance_percent")
+                .is_some_and(|p| p.as_f64().is_some_and(|p| p > 0.0))
+        {
+            o.remove("tolerance_percent");
         }
         if let Some(m) = o.get_mut("meta") {
             match m.as_object_mut() {
@@ -163,6 +177,7 @@ pub(super) fn writer(
     out: &Path,
     catalog: &[Value],
     created: Option<f64>,
+    tolerance_percent: Option<f64>,
 ) -> Res<Writer<std::io::BufWriter<std::fs::File>>> {
     Ok(Writer::create(
         out,
@@ -171,6 +186,7 @@ pub(super) fn writer(
             created,
             segment_samples: usize::MAX,
             hint: true,
+            tolerance_percent,
         },
     )?)
 }
@@ -246,7 +262,14 @@ fn unhex(s: &str, line: usize) -> Res<Vec<u8>> {
 
 /// Read a CSV file in one of the layouts `export` and `read` write: `time,value`, `channel,time,value`,
 /// `time,id,bus,flags,len,data` (CAN), or a wide table with a time column and one column per channel.
-pub fn import(ctx: &Ctx, input: &Path, name: Option<&str>, out: &Path, overview: bool) -> Res<i32> {
+pub fn import(
+    ctx: &Ctx,
+    input: &Path,
+    name: Option<&str>,
+    out: &Path,
+    tolerance: Option<f64>,
+    overview: bool,
+) -> Res<i32> {
     let guard = super::Output::claim(out)?;
     let text = std::fs::read_to_string(input)
         .map_err(|e| Fail(format!("{}: {e}", input.display()), Value::Null, 1))?;
@@ -386,7 +409,7 @@ pub fn import(ctx: &Ctx, input: &Path, name: Option<&str>, out: &Path, overview:
         .zip(&widths)
         .map(|(s, &w)| sort(s, w))
         .collect();
-    let mut wr = writer(out, &catalog, None)?;
+    let mut wr = writer(out, &catalog, None, tolerance)?;
     let n = write_all(&mut wr, &widths, &series)?;
     let code = done(ctx, wr, out, catalog.len(), n, overview)?;
     guard.keep();
@@ -434,6 +457,7 @@ pub fn cut<S: Source>(
     names: &[String],
     w: &Window,
     out: &Path,
+    tolerance: Option<f64>,
     overview: bool,
 ) -> Res<i32> {
     let guard = super::Output::claim(out)?;
@@ -444,9 +468,13 @@ pub fn cut<S: Source>(
     };
     let (a, b) = window(r, w)?;
     let mut catalog: Vec<Value> = ids.iter().map(|&i| r.channels()[i].json.clone()).collect();
-    place_meta(&mut catalog, r.channels()[0].json.get("meta").cloned());
+    place_first(
+        &mut catalog,
+        r.channels()[0].json.get("meta").cloned(),
+        r.tolerance_percent(),
+    );
     let widths = widths(&catalog)?;
-    let mut wr = writer(out, &catalog, r.created())?;
+    let mut wr = writer(out, &catalog, r.created(), tolerance)?;
     let mut total = 0u64;
     let first = r.segments().partition_point(|s| s.end < a);
     let last = r.segments().partition_point(|s| s.start <= b);
@@ -471,8 +499,14 @@ pub fn cut<S: Source>(
 // ---- merge ----
 
 /// Combine several files into one. Channels are matched by name; their samples are merged in time order, and at
-/// equal times the earlier input comes first.
-pub fn merge(ctx: &Ctx, inputs: &[String], out: &Path, overview: bool) -> Res<i32> {
+/// equal times the earlier input comes first. The result carries the largest `tolerance_percent` of the inputs.
+pub fn merge(
+    ctx: &Ctx,
+    inputs: &[String],
+    out: &Path,
+    tolerance: Option<f64>,
+    overview: bool,
+) -> Res<i32> {
     let guard = super::Output::claim(out)?;
     if inputs.len() < 2 {
         return fail("merge needs at least two input files");
@@ -546,9 +580,13 @@ pub fn merge(ctx: &Ctx, inputs: &[String], out: &Path, overview: bool) -> Res<i3
             }
         }
     }
-    place_meta(
+    place_first(
         &mut catalog,
         (!meta.is_empty()).then_some(Value::Object(meta)),
+        readers
+            .iter()
+            .filter_map(|r| r.tolerance_percent())
+            .max_by(f64::total_cmp),
     );
     let created = readers
         .iter()
@@ -565,7 +603,7 @@ pub fn merge(ctx: &Ctx, inputs: &[String], out: &Path, overview: bool) -> Res<i3
         .iter()
         .filter_map(|r| r.span().map(|s| s.0))
         .fold(f64::INFINITY, f64::min);
-    let mut wr = writer(out, &catalog, created)?;
+    let mut wr = writer(out, &catalog, created, tolerance)?;
     let mut total = 0u64;
     let mut lo = start;
     for (e, &hi) in edges.iter().enumerate() {

@@ -2,7 +2,7 @@
 
 use crate::encode::{self, PAGE};
 use crate::format::*;
-use crate::reader::{parse_catalog, CanFrame, Kind};
+use crate::reader::{parse_catalog, tolerance_mark, CanFrame, Kind};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs::File;
@@ -26,6 +26,10 @@ pub struct WriterOptions {
     pub segment_samples: usize,
     /// Write the plain-text [`HINT`] after the catalog.
     pub hint: bool,
+    /// Round numeric values to make the file smaller: no value changes by more than this percentage of the usual range
+    /// of its channel within a page. Must be above 0 and at most 1. Pages of whole numbers and text, `enum` and CAN
+    /// channels stay exact. Stored as `tolerance_percent` on the first catalog entry. None keeps every value exact.
+    pub tolerance_percent: Option<f64>,
 }
 
 impl Default for WriterOptions {
@@ -34,6 +38,7 @@ impl Default for WriterOptions {
             created: None,
             segment_samples: 1 << 20,
             hint: true,
+            tolerance_percent: None,
         }
     }
 }
@@ -53,6 +58,8 @@ pub fn can_channel(name: &str) -> Value {
 
 struct Buffer {
     width: usize,
+    /// Percentage to round this channel's values by, if any.
+    tolerance: Option<f64>,
     /// Latest time written to this channel, committed or not.
     last: f64,
     times: Vec<f64>,
@@ -301,7 +308,11 @@ impl<W: Write> Writer<W> {
                 };
                 let raw = &self.bufs[id].values[start * width..end * width];
                 let enc = if width == 8 {
-                    encode::values(&floats(raw))
+                    let mut v = floats(raw);
+                    if let Some(p) = self.bufs[id].tolerance {
+                        encode::round_page(&mut v, p);
+                    }
+                    encode::values(&v)
                 } else {
                     encode::can(raw)
                 };
@@ -411,6 +422,7 @@ fn start(channels: &[Value], opts: &WriterOptions) -> io::Result<(Vec<u8>, Vec<B
         "catalog entries must be JSON objects",
     )?;
     check_meta_and_text(channels, &parsed)?;
+    check_tolerance(channels, opts.tolerance_percent)?;
     let mut cat = channels.to_vec();
     for e in cat.iter_mut().skip(1) {
         e.as_object_mut().unwrap().remove("created");
@@ -418,6 +430,9 @@ fn start(channels: &[Value], opts: &WriterOptions) -> io::Result<(Vec<u8>, Vec<B
     if let Some(c) = opts.created {
         ensure(c.is_finite(), "created must be a finite Unix time")?;
         cat[0]["created"] = json!(c);
+    }
+    if let Some(p) = opts.tolerance_percent {
+        cat[0]["tolerance_percent"] = json!(p);
     }
     let json = serde_json::to_vec(&cat)?;
     ensure(json.len() <= MAX_META, "the catalog is larger than 16 MiB")?;
@@ -433,6 +448,9 @@ fn start(channels: &[Value], opts: &WriterOptions) -> io::Result<(Vec<u8>, Vec<B
         .iter()
         .map(|c| Buffer {
             width: if c.kind == Kind::Can { CAN_WIDTH } else { 8 },
+            tolerance: opts
+                .tolerance_percent
+                .filter(|_| c.kind == Kind::Numeric && !c.is_text() && c.labels.is_empty()),
             last: f64::NEG_INFINITY,
             times: vec![],
             values: vec![],
@@ -461,6 +479,35 @@ fn check_meta_and_text(channels: &[Value], parsed: &[crate::Channel]) -> io::Res
                 "a text channel must be numeric and have no enum",
             )?;
         }
+    }
+    Ok(())
+}
+
+/// The rounding a file is written with, and the mark of an earlier rounding that a copied catalog may carry.
+fn check_tolerance(channels: &[Value], percent: Option<f64>) -> io::Result<()> {
+    if let Some(p) = percent {
+        ensure(
+            p > 0.0 && p <= 1.0,
+            "tolerance_percent must be above 0 and at most 1; leave it out to keep every value exact",
+        )?;
+    }
+    for (i, e) in channels.iter().enumerate() {
+        let Some(mark) = e.get("tolerance_percent") else {
+            continue;
+        };
+        ensure(
+            i == 0,
+            "tolerance_percent belongs on the first catalog entry",
+        )?;
+        ensure(
+            tolerance_mark(e).is_some(),
+            "tolerance_percent must be a positive number",
+        )?;
+        // A second rounding would add its error to the first, and the stored value would no longer be true.
+        ensure(
+            percent.is_none(),
+            &format!("the values were already rounded with tolerance_percent {mark}; they cannot be rounded again"),
+        )?;
     }
     Ok(())
 }
